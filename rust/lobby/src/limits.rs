@@ -103,7 +103,7 @@ pub mod caps {
     pub const STREAMS_PER_CONNECTION: usize = 256;
 }
 
-/// Flooding (Alex 2026-12-21): every call a player makes (all its connections, every method) in one bucket. The game's
+/// Flooding: every call a player makes (all its connections, every method) in one bucket. The game's
 /// own traffic averages 1-2 calls/s with bursts of 10-17/s, and ~70 in the second after it connects; on 2026-12-20 two
 /// lone players' games sent 15/s for 9 minutes and 39/s (63 at peak) for 7, under every per-method limit above. A player
 /// floods once this bucket has stayed empty for [`FLOOD_SUSTAIN_SECS`]: at 15/s that is ~90 s in, at 40/s ~40 s.

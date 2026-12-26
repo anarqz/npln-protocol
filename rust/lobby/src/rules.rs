@@ -56,7 +56,7 @@ pub trait GameRules: Send + Sync + 'static {
     }
 
     /// The hosts this game's services are at, as the game asks for them: what the certificate a server makes for itself
-    /// (`server host`) is for. `*` stands for one part of a name.
+    /// is for. `*` stands for one part of a name.
     fn host_names(&self) -> Vec<String> {
         HOST_NAMES.map(str::to_owned).into()
     }

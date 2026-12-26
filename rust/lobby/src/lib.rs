@@ -42,7 +42,7 @@ pub type ConnId = u64;
 /// One per HTTP/2 stream within a connection, allocated by the transport.
 pub type StreamId = u64;
 
-/// Lobby configuration (from `config/server.toml` `[lobby]`).
+/// Lobby configuration.
 #[derive(Clone, Debug)]
 pub struct CoreConfig {
     /// Address the game's peers and NAT probes reach this lobby at (LAN or public IPv4).
@@ -79,7 +79,7 @@ pub struct CoreConfig {
     pub flood: Flood,
 }
 
-/// What the lobby does about flooding (Alex 2026-12-21: watch first, then enforce).
+/// What the lobby does about flooding.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Flood {
     /// Not tracked.

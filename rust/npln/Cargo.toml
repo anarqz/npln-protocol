@@ -1,0 +1,28 @@
+[package]
+name = "npln"
+description = "Serves a game's lobby on the NPLN protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+gateway = { path = "../gateway" }
+lobby = { path = "../lobby" }
+product.workspace = true
+tokio = { workspace = true, features = ["net", "sync"] }
+# The lobby's certificate
+rand = "0.8"
+rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
+rsa = "0.9"
+rustls-pki-types = "1"
+time = "0.3"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
+h2 = "0.4"
+http = "1"
+bytes = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls-pki-types = { version = "1", features = ["std"] }

@@ -1710,8 +1710,8 @@ impl State {
                     return Err(Out::status(code::PERMISSION_DENIED, ban_message()));
                 }
                 // Every caller here is signed in: `registered` is the gamertag of its ticket (the account), `claimed`
-                // what the game sent. Both go in the log, so the account behind a claimed name is known (Alex
-                // 2026-12-19). With spoof_kick the player is kicked at once, not banned; otherwise the write goes
+                // what the game sent. Both go in the log, so the account behind a claimed name is known.
+                // With spoof_kick the player is kicked at once, not banned; otherwise the write goes
                 // on below with the ticket's name in place of the claimed one. A split-screen seat (2+ players) is
                 // only logged: what its second local player writes is not proven yet (would-ban lines with
                 // players=2 claimed names longer than any gamertag), so a kick there could hit honest players.

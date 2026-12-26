@@ -115,7 +115,7 @@ async fn sign_in(h2: &mut SendRequest<Bytes>, token: &str) -> Result<(String, St
 async fn a_program_serves_its_own_lobby() {
     let dir = std::env::temp_dir().join(format!("npln-own-players-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let (cert, key) = npln_server::certificate(&Game.host_names(), "a test").unwrap();
+    let (cert, key) = npln::certificate(&Game.host_names(), "a test").unwrap();
     std::fs::write(dir.join("cert.pem"), &cert).unwrap();
     std::fs::write(dir.join("key.pem"), key).unwrap();
 
@@ -135,10 +135,10 @@ async fn a_program_serves_its_own_lobby() {
         relay_ports: None,
         tls: Some((dir.join("cert.pem"), dir.join("key.pem"))),
     };
-    let voice = npln_server::Voice { listen: voice, video: false, video_budget: 0 };
+    let voice = npln::Voice { listen: voice, video: false, video_budget: 0 };
     let serving = tokio::spawn({
         let core = core.clone();
-        async move { npln_server::serve_lobby(core, games, Some(voice)).await.map_err(|e| e.to_string()) }
+        async move { npln::serve_core(core, games, Some(voice)).await.map_err(|e| e.to_string()) }
     });
     let mut first = Err(String::new());
     for _ in 0..100 {

@@ -1574,7 +1574,7 @@ fn rules_that_rewrite_nothing_leave_writes_as_they_are() {
     assert_eq!(get(&w, &ana, &ps).and_then(|d| d.get("vr").and_then(Value::as_int)), Some(10_000));
 }
 
-// ---- flooding (Alex 2026-12-21) ---------------------------------------------------------------------
+// ---- flooding ---------------------------------------------------------------------
 
 /// Bia writes 40 times a second for `secs` (a flood like 2026-12-20's): every answer, in order.
 fn flood_writes(w: &World, bia: &Player, doc: &str, secs: f64) -> Vec<Result<Vec<u8>, u32>> {
