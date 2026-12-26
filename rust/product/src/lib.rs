@@ -7,7 +7,7 @@
 //! the wire or on disk (the seat-ticket prefix, the user-id namespace, the token issuer, the TURN realm, the directory
 //! slug, the names of environment variables and folders, what players are told) comes from one [`Product`], which the
 //! game's server program installs first thing ([`install`]). Without one, the workspace's own neutral identity
-//! ([`Product::DEFAULT`]) is used: that is what its tests and its reference server run as.
+//! ([`Product::DEFAULT`]) is used: that is what its tests run as.
 
 use std::sync::OnceLock;
 
@@ -19,18 +19,18 @@ pub struct Product {
     /// Lowercase id, `[a-z0-9-]`: the user-id namespace (`<id>-user/<name>`), the token issuer, the TURN realm and
     /// credentials, the default server name, the data folder (`<id>-data`) and the prefix of log lines.
     pub id: &'static str,
-    /// The game's id at the directory (`/v2/<game>/announce`): `id`, unless the product is known there under another.
+    /// The game's id where its servers are listed, if they are: `id`, unless it is known there by another.
     pub game: &'static str,
     /// What a seat ticket starts with, before its first dot.
     pub ticket_prefix: &'static str,
     /// Prefix of the environment variables the server reads (`<PREFIX>_PUBLIC_IP`, ...), without the underscore.
     pub env_prefix: &'static str,
-    /// The release, sent as `version` when a seat server announces itself.
+    /// The release, for a server that tells it.
     pub version: &'static str,
 }
 
 impl Product {
-    /// The identity of this workspace itself: its tests and its reference server.
+    /// The identity of this workspace itself: its tests.
     pub const DEFAULT: Product =
         Product { name: "NPLN", id: "npln", game: "npln", ticket_prefix: "npln1", env_prefix: "NPLN", version: env!("CARGO_PKG_VERSION") };
 

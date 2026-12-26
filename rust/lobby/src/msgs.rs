@@ -697,9 +697,9 @@ mod tests {
         assert!(latency_servers(None).is_empty());
         assert!(latency_servers(Some("a|b|c|x|1")).is_empty(), "malformed: empty list");
         assert!(latency_servers(Some("a|b|c|1")).is_empty());
-        let r = latency_servers(Some("lp1|192.168.68.53|jp|8905|-1"));
+        let r = latency_servers(Some("lp1|192.0.2.53|jp|8905|-1"));
         let s = wire::bytes_field(&r, 1).unwrap().unwrap();
-        assert_eq!(wire::str_field(s, 2).unwrap().as_deref(), Some("192.168.68.53"));
+        assert_eq!(wire::str_field(s, 2).unwrap().as_deref(), Some("192.0.2.53"));
         assert_eq!(wire::varint_field(s, 4).unwrap(), Some(8905));
         assert_eq!(wire::varint_field(s, 5).unwrap(), Some(u64::MAX), "int32 -1 is a 10-byte varint");
     }

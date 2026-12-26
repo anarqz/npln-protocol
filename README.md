@@ -35,7 +35,9 @@ npln::serve_core(core, addresses, None).await?;
   method has a default, which is "the game adds nothing". `lobby::testkit` (feature `testkit`) is a game-like client for tests of a game's rules.
 - **`MyPlayers`** implements `lobby::Players`: whom a sign-in token belongs to. Players are known by a key that never changes, so a new
   name is the same player. `rust/lobby/src/players.rs` says what else your program tells the Core: who still plays, their friends, who is banned.
-  Or let a server of yours sign tickets, and give their public keys to `lobby::Core::with_rules`.
+  Or let a server of yours sign tickets, and give their public keys to `lobby::Core::with_rules` in its`CoreConfig { ticket_keys, require_ticket: true, .. }`. **Without`require_ticket`, the default for tests on one PC, anybody gets in under any name.**
+- **The seat server** in the comments is any program of yours that signs those tickets and tells the lobby who still plays, and its **launcher** is whatever players sign in with.
+  With `Players` there is neither. In `MY_PRODUCT`, `game` is the same as `id` unless you list your servers somewhere under another name, and`ticket_prefix` can be any word.
 
 `rust/npln/tests/own_players.rs` is a whole server program: a certificate of its own, players of its own, two games that meet.
 

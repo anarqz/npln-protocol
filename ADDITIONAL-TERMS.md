@@ -9,8 +9,8 @@ Copyright (C) 2026 anarqz and contributors.
 
 ## 1. No credit line
 
-Nothing built on this software has to credit it with a line of text. The copyright and license notices in the files stay, as
-the license says (sections 4 and 5).
+Earlier versions of this code had to be credited, with a line of text, by whatever was built on them. That is no longer asked, for this
+version or for any earlier one. The copyright and license notices in the files stay, as the license says (sections 4 and 5).
 
 ## 2. Origin and names (sections 7(c) and 7(e))
 
