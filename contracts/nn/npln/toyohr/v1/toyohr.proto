@@ -1,0 +1,420 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 anarqz and contributors. Part of npln-protocol: https://github.com/anarqz/npln-protocol
+// Free software under the GNU AGPL v3 or later (LICENSE), with the terms in ADDITIONAL-TERMS.md.
+// Wire contract for NPLN services, written by NPLN contributors so that an independent server can interoperate with
+// the game client. It is a description, not a copy: it contains no game code. The package, service and method names,
+// and some field names, are the ones the client uses, because the protocol needs them.
+//
+// nn.npln.toyohr.v1: the services one game has of its own. Here are those it calls on its way into its lobby; it has
+// more (records of its matches, festivals, replays, scenarios). The numbers and types are facts published by the
+// NPLN-Protocols and openpak/npln projects (NOTICE.md), checked against the requests the game sends to a local server.
+syntax = "proto3";
+
+package nn.npln.toyohr.v1;
+
+import "google/protobuf/duration.proto";
+import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
+import "nn/npln/gamesync/v1/values.proto";
+
+// ---- what is played when ----
+
+// The game reads the four lists as one: each has to describe the present, or it takes none of them.
+service Schedule {
+  rpc SelectVsParams(SelectVsParamsRequest) returns (SelectVsParamsResponse);
+  rpc SelectVsSchedules(SelectVsSchedulesRequest) returns (SelectVsSchedulesResponse);
+  rpc SelectCoopSchedules(SelectCoopSchedulesRequest) returns (SelectCoopSchedulesResponse);
+  rpc SelectSeasonSchedules(SelectSeasonSchedulesRequest) returns (SelectSeasonSchedulesResponse);
+  rpc SelectLeagueSchedules(SelectLeagueSchedulesRequest) returns (SelectLeagueSchedulesResponse);
+}
+
+message SelectVsParamsRequest {
+  string target = 1;  // tenants/<t>/targets/<target>
+  string etag = 2;
+  google.protobuf.Timestamp current_time = 3;
+  int32 count = 4;
+}
+
+message SelectVsParamsResponse {
+  bool unknown_1 = 1;
+  VsParams params = 2;
+  string etag = 3;
+}
+
+message VsParams {
+  string name = 1;  // <target>/vsParams/<id>
+  google.protobuf.Timestamp unknown_2 = 2;
+  google.protobuf.Timestamp unknown_3 = 3;
+  gamesync.v1.MapValue attributes = 4;
+  string params_set_id = 5;
+}
+
+message SelectVsSchedulesRequest {
+  string target = 1;
+  string etag = 2;
+  google.protobuf.Timestamp current_time = 3;
+  google.protobuf.Duration select_duration = 4;
+}
+
+message SelectVsSchedulesResponse {
+  bool unknown_1 = 1;
+  repeated VsSchedule schedules = 2;  // 5 to 12
+  string etag = 3;
+}
+
+message VsSchedule {
+  string name = 1;  // <target>/vsSchedules/<id>
+  google.protobuf.Timestamp start_time = 2;
+  google.protobuf.Timestamp end_time = 3;
+  OpenStages regular = 4;
+  repeated RuledStages ranked = 5;  // the series, then the open one
+  RuledStages x = 6;
+  LeagueStages league = 7;
+  string schedule_set_id = 8;
+}
+
+message OpenStages {
+  repeated int32 stages = 1;
+  gamesync.v1.MapValue attributes = 2;
+}
+
+message RuledStages {
+  int32 rule = 1;
+  repeated int32 stages = 2;
+  gamesync.v1.MapValue attributes = 3;
+}
+
+message LeagueStages {
+  int32 unknown_1 = 1;
+  int32 rule = 2;
+  repeated int32 stages = 3;
+  gamesync.v1.MapValue unknown_4 = 4;
+  gamesync.v1.MapValue unknown_5 = 5;
+}
+
+message SelectCoopSchedulesRequest {
+  string target = 1;
+  string etag = 2;
+  google.protobuf.Timestamp current_time = 3;
+}
+
+message SelectCoopSchedulesResponse {
+  bool unknown_1 = 1;
+  repeated CoopSchedule schedules = 2;  // the present one and at least two more
+  string etag = 3;
+}
+
+message CoopSchedule {
+  message Shift {
+    int32 stage = 1;
+    string boss = 2;
+    repeated int64 weapons = 3;  // -1: random
+    int32 rare_weapon = 4;       // -1: random
+    string reward_kind = 5;
+    int32 reward_id = 6;
+    gamesync.v1.MapValue attributes = 7;
+  }
+
+  string name = 1;  // <target>/coopSchedules/<id>
+  int32 unknown_2 = 2;
+  string schedule_set_id = 3;
+  google.protobuf.Timestamp start_time = 4;
+  google.protobuf.Timestamp end_time = 5;
+  Shift shift = 6;
+  reserved 7, 8;  // two kinds of special shifts
+  string shift_id = 9;
+  google.protobuf.Timestamp unknown_10 = 10;
+}
+
+message SelectSeasonSchedulesRequest {
+  string tenant = 1;
+  string etag = 2;
+  google.protobuf.Timestamp current_time = 3;
+  int32 count = 4;
+  string target = 5;
+}
+
+message SelectSeasonSchedulesResponse {
+  bool unknown_1 = 1;
+  repeated SeasonSchedule schedules = 2;  // the last one is the present one
+  string etag = 3;
+}
+
+message SeasonSchedule {
+  string name = 1;  // tenants/<t>/seasonSchedules/<id>
+  int32 season = 2;
+  int32 unknown_3 = 3;
+  google.protobuf.Timestamp start_time = 4;
+  google.protobuf.Timestamp end_time = 5;
+  gamesync.v1.MapValue attributes = 6;
+  string schedule_set_id = 7;
+}
+
+message SelectLeagueSchedulesRequest {
+  string target = 1;
+  google.protobuf.Timestamp current_time = 2;
+}
+
+// None is a good answer.
+message SelectLeagueSchedulesResponse {
+  repeated LeagueSchedule schedules = 1;
+}
+
+message LeagueSchedule {
+  message Slot {
+    string name = 1;
+    google.protobuf.Timestamp start_time = 2;
+    google.protobuf.Timestamp end_time = 3;
+  }
+
+  string name = 1;  // <target>/leagueSchedules/<id>
+  int32 rule = 2;
+  repeated int32 stages = 3;
+  gamesync.v1.MapValue attributes = 4;
+  string schedule_set_id = 5;
+  google.protobuf.Timestamp unknown_6 = 6;
+  repeated Slot slots = 7;
+  google.protobuf.Timestamp start_time = 8;
+  google.protobuf.Timestamp end_time = 9;
+}
+
+// ---- festivals, and what a player has won ----
+
+service FestService {
+  // Between festivals too: one that is still to come.
+  rpc SelectFestSchedule(SelectFestScheduleRequest) returns (SelectFestScheduleResponse);
+}
+
+message SelectFestScheduleRequest {
+  string tenant = 1;
+  string region = 2;  // JP, US, EU, AP
+  string target = 3;  // the last part of a target's name
+}
+
+message SelectFestScheduleResponse {
+  FestSchedule schedule = 1;
+}
+
+message FestSchedule {
+  message Timetable {
+    google.protobuf.Timestamp open_time = 1;
+    google.protobuf.Timestamp start_time = 2;
+    google.protobuf.Timestamp mid_time = 3;
+    google.protobuf.Timestamp end_time = 4;
+    google.protobuf.Timestamp close_time = 5;
+  }
+  message Shown {
+    google.protobuf.Timestamp start_time = 1;
+    google.protobuf.Timestamp end_time = 2;
+  }
+
+  string name = 1;  // tenants/<t>/festSchedules/<id>
+  string fest = 2;  // tenants/<t>/fests/<id>
+  repeated string regions = 3;
+  string target = 4;
+  string game_data = 5;
+  string game_data_revision = 6;
+  Timetable timetable = 7;
+  map<string, Shown> shown = 8;  // by region
+  gamesync.v1.MapValue attributes = 9;
+}
+
+service GameRecord {
+  // After a NOT_FOUND for the ugcstore document of a player's records.
+  rpc InitializeAttributes(InitializeAttributesRequest) returns (InitializeAttributesResponse);
+  // Asked at the door of the lobby for the festival SelectFestSchedule tells of, even one still to come.
+  rpc CreateFestPowerMeasurement(CreateFestPowerMeasurementRequest) returns (FestPowerMeasurement);
+}
+
+message CreateFestPowerMeasurementRequest {
+  string user = 1;
+  FestPowerMeasurement record = 2;
+}
+
+message FestPowerMeasurement {
+  string name = 1;  // <user>/festPowerMeasurements/<id>
+  gamesync.v1.MapValue fields = 2;
+  google.protobuf.Timestamp create_time = 3;
+  google.protobuf.Timestamp update_time = 4;
+  string document = 5;
+}
+
+// The answer has to hold what was asked for, or the game asks again without end.
+message InitializeAttributesRequest {
+  message Battles {
+    int32 season = 1;
+    double rate = 2;
+  }
+  message Rule {}
+  message Season {
+    int32 season = 1;
+  }
+  message Coop {}
+  message CoopShift {
+    string shift_id = 1;
+  }
+  message CoopGrade {
+    int32 points = 1;
+  }
+
+  string user = 1;
+  string kind = 2;
+  reserved 3 to 5;
+  Battles first_battles = 6;
+  Rule first_zones = 7;
+  Rule first_tower = 8;
+  Rule first_rainmaker = 9;
+  Rule first_clams = 10;
+  Rule first_x_zones = 11;
+  Rule first_x_tower = 12;
+  Rule first_x_rainmaker = 13;
+  Rule first_x_clams = 14;
+  Coop first_shifts = 15;
+  CoopShift shift = 16;
+  CoopGrade grade = 17;
+  Season new_season = 18;
+}
+
+message InitializeAttributesResponse {
+  gamesync.v1.MapValue attributes = 1;
+  string document = 2;
+}
+
+// ---- messages between players ----
+
+service LobbyMessaging {
+  // Opens with a KeepAlive. At sign-in the game sends itself a message and goes on when it arrives here.
+  rpc RecvMessage(RecvMessageRequest) returns (stream RecvMessageResponse);
+  rpc SendMessage(SendMessageRequest) returns (google.protobuf.Empty);
+  rpc SendLobbyMessage(SendLobbyMessageRequest) returns (google.protobuf.Empty);
+}
+
+message RecvMessageRequest {
+  string user = 1;
+  string lobby = 2;
+  string resume_token = 3;
+  string language = 4;
+}
+
+message RecvMessageResponse {
+  oneof payload {
+    ReceivedMessage message = 1;
+    KeepAlive keep_alive = 2;
+  }
+}
+
+message ReceivedMessage {
+  MessageBody body = 1;
+  string sender_user = 2;  // by its real tenant, never tenants/current
+  string resume_token = 4;
+  google.protobuf.Timestamp send_time = 5;
+}
+
+message KeepAlive {
+  google.protobuf.Duration idle_timeout = 1;
+  // {"v":1,"t":"<ms>-<n>"}; the game drops what is older than the last one it saw.
+  string resume_token = 2;
+}
+
+message MessageBody {
+  string request_id = 1;
+  gamesync.v1.MapValue fields = 2;
+  string message_type = 3;
+}
+
+message SendMessageRequest {
+  string user = 1;
+  repeated string receiver_users = 2;
+  MessageBody body = 3;
+}
+
+message SendLobbyMessageRequest {
+  string user = 1;
+  string lobby = 2;
+  MessageBody body = 3;
+}
+
+// ---- a player's save ----
+
+service CloudSave {
+  // NOT_FOUND for a player without one: the game then creates it from the save it has.
+  rpc GetSaveRecord(GetSaveRecordRequest) returns (SaveRecord);
+  rpc CreateSaveRecord(CreateSaveRecordRequest) returns (SaveRecord);
+  rpc WriteSaveRecord(WriteSaveRecordRequest) returns (WriteSaveRecordResponse);
+  rpc ChangeUserName(ChangeUserNameRequest) returns (ChangeUserNameResponse);
+}
+
+message SaveRecord {
+  string name = 1;  // tenants/<t>/saveRecords/<user id>
+  gamesync.v1.MapValue save_data = 2;
+  google.protobuf.Timestamp create_time = 3;
+  google.protobuf.Timestamp update_time = 4;
+}
+
+message GetSaveRecordRequest {
+  string name = 1;
+}
+
+message CreateSaveRecordRequest {
+  string parent = 1;
+  string id = 2;
+  SaveRecord record = 3;
+}
+
+// Its save_data is what changed: maps merge, anything else replaces.
+message WriteSaveRecordRequest {
+  string name = 1;
+  google.protobuf.Timestamp update_time = 2;
+  string event = 3;
+  gamesync.v1.MapValue event_fields = 4;
+  SaveRecord record = 5;
+}
+
+message WriteSaveRecordResponse {
+  google.protobuf.Timestamp update_time = 1;
+}
+
+message ChangeUserNameRequest {
+  string record = 1;
+  string user_name = 2;
+  google.protobuf.Timestamp update_time = 3;
+  bytes language = 4;
+}
+
+message ChangeUserNameResponse {
+  string identifier = 1;  // the four digits behind the name
+  google.protobuf.Timestamp unknown_2 = 2;
+  google.protobuf.Timestamp unknown_3 = 3;
+}
+
+// ---- what players are told about themselves and show each other ----
+
+service UserScreening {
+  // NOT_FOUND for a player with none. An empty OK is a violation without a name, and the game aborts on it.
+  rpc GetViolation(GetViolationRequest) returns (GetViolationResponse);
+}
+
+message GetViolationRequest {
+  string name = 1;
+}
+
+message GetViolationResponse {}
+
+service Locker {
+  rpc SelectDocuments(SelectDocumentsRequest) returns (SelectDocumentsResponse);
+}
+
+service Canola {
+  rpc SelectDocuments(SelectDocumentsRequest) returns (SelectDocumentsResponse);
+}
+
+message SelectDocumentsRequest {
+  string tenant = 1;
+  string kind = 2;
+  gamesync.v1.MapValue params = 3;
+}
+
+// Its documents (field 1) are ugcstore's. None is a good answer.
+message SelectDocumentsResponse {
+  reserved 1;
+}

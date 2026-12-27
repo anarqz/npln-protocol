@@ -32,6 +32,9 @@ pub mod nn {
         pub mod maintenance {
             package!(v1, "nn.npln.maintenance.v1");
         }
+        pub mod toyohr {
+            package!(v1, "nn.npln.toyohr.v1");
+        }
         pub mod ugcstore {
             package!(v1, "nn.npln.ugcstore.v1");
         }

@@ -13,6 +13,8 @@
 //! - RST_STREAM from the client → `reset`; every TCP close (clean, error,
 //!   TLS failure after the handshake) → `connection_closed`.
 
+use base64::engine::general_purpose::STANDARD_NO_PAD;
+use base64::Engine as _;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -300,11 +302,14 @@ async fn stream<B: Backend>(req: Request<RecvStream>, mut respond: SendResponse<
                         return;
                     }
                 }
-                Some(Out::End { grpc_status, message }) => {
+                Some(Out::End { grpc_status, message, details }) => {
                     let mut t = HeaderMap::new();
                     t.insert("grpc-status", HeaderValue::from(grpc_status));
                     if let Some(m) = message.as_deref().and_then(|m| HeaderValue::from_str(&encode_message(m)).ok()) {
                         t.insert("grpc-message", m);
+                    }
+                    if let Some(d) = details.and_then(|d| HeaderValue::from_str(&STANDARD_NO_PAD.encode(d)).ok()) {
+                        t.insert("grpc-status-details-bin", d);
                     }
                     let _ = send.send_trailers(t);
                     summary(&format!("grpc-status {grpc_status}"), msgs_in, bytes_in, msgs_out, bytes_out);

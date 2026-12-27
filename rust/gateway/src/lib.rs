@@ -49,8 +49,8 @@ pub struct Call<'a> {
 pub enum Out {
     /// One protobuf message, unframed.
     Message(Vec<u8>),
-    /// Trailers; the stream is finished.
-    End { grpc_status: u32, message: Option<String> },
+    /// Trailers; the stream is finished. `details`: an encoded `google.rpc.Status`, for `grpc-status-details-bin`.
+    End { grpc_status: u32, message: Option<String>, details: Option<Vec<u8>> },
 }
 
 /// The game protocol behind the gateway (the lobby crate's Core). Called

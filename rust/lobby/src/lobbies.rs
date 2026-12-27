@@ -33,6 +33,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::docs::{Store, Write};
+use crate::value::{Document, Fields, Value};
 use crate::rules::{GameRules, MatchGroup, NoRules, NoSessionRules, Search, SessionRules, TeamMember};
 use crate::{ConnId, StreamId};
 
@@ -313,6 +314,8 @@ pub struct Lobby {
     left: HashMap<String, f64>,
     /// Its members are numbered in it, in join order ([`GameRules::numbers_by_session`]).
     own_numbers: bool,
+    /// Says of itself what the services say of a session ([`GameRules::session_settings`]).
+    pub settings: bool,
     /// When the match being played started.
     event_since: Option<f64>,
     /// When the last match started (its first referee request, for a game that has one); kept after it ended.
@@ -350,6 +353,15 @@ pub struct Room {
     pub shut_since: Option<f64>,
     /// When the game last opened it again: its last match was over.
     pub reopened_at: Option<f64>,
+}
+
+/// Session attributes (encoded) with what the services add to them: the config the session was made with and its Room
+/// ID, "" before it has one.
+pub fn with_config(attributes: &[u8], config: &str, alias: &str) -> Vec<u8> {
+    let mut fields = Fields::decode(attributes).unwrap_or_default();
+    fields.set("_BaseConfigName", Value::str(config));
+    fields.set("_AliasSuffix", Value::str(alias));
+    fields.encode().into_bytes()
 }
 
 impl Room {
@@ -434,6 +446,7 @@ impl Lobby {
             one_match: rules.one_match(mode),
             left: HashMap::new(),
             own_numbers: rules.numbers_by_session(mode),
+            settings: rules.session_settings(mode),
             event_since: None,
             event_started_at: None,
             event_ended_at: None,
@@ -495,6 +508,42 @@ impl Lobby {
         lobby.add_seat(&ticket, ussid);
         lobby.seats[0].assigned_at = Some(now);
         lobby
+    }
+
+    /// The attributes others see of it (encoded): a room's; a matchmade session's only where it says its settings.
+    pub fn attributes(&self) -> Vec<u8> {
+        match &self.room {
+            Some(room) => room.attributes.clone(),
+            None if self.settings => with_config(&[], &self.mode, ""),
+            None => Vec::new(),
+        }
+    }
+
+    /// The documents the services keep of a session ([`GameRules::session_settings`]), as it starts: its settings
+    /// (twice: the members change the one, the server copies it to the other), its counts, its lifetime, its password.
+    pub fn settings_documents(&self, now: u64) -> Vec<Document> {
+        let password = self.room.as_ref().map(|r| r.password.clone()).unwrap_or_default();
+        let settings = Fields::new()
+            .with("bfmax", Value::Int((self.capacity as i64 - 3).max(1)))
+            .with("bfmin", Value::Int(1))
+            .with("cp", Value::Bool(true))
+            .with("ebf", Value::Bool(false))
+            .with("ip", Value::Bool(true))
+            .with("pw", Value::str(&password))
+            .with("prp", Value::Map(Fields::decode(&self.attributes()).unwrap_or_default()));
+        let lifetime = Fields::new().with("etn", Value::Bool(false)).with("ett", Value::Timestamp(now + 24 * 3600));
+        vec![
+            Document::new(GS_META, settings.clone(), now),
+            Document::new(GS_SHARED, settings, now),
+            self.count_document(now),
+            Document::new("docs/__gs/n", lifetime, now),
+            Document::new("docs/__gs/ck", Fields::new().with("k", Value::str(password)), now),
+        ]
+    }
+
+    /// How many are in it.
+    pub fn count_document(&self, now: u64) -> Document {
+        Document::new("docs/__gs/r", Fields::new().with("ipc", Value::Int(self.players() as i64)).with("dpc", Value::Int(0)), now)
     }
 
     pub fn players(&self) -> usize {

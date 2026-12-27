@@ -59,7 +59,7 @@ impl Backend for Fake {
         let (path, out, acc) = c.get(&(conn, stream)).unwrap();
         if path == "/echo/Unary" {
             let _ = out.send(Out::Message(acc.clone()));
-            let _ = out.send(Out::End { grpc_status: 0, message: None });
+            let _ = out.send(Out::End { grpc_status: 0, message: None, details: None });
         }
     }
     fn reset(&self, conn: ConnId, stream: StreamId) {

@@ -70,14 +70,20 @@ impl Presence {
     }
 }
 
-/// `SubscribeFriendUsersResponse`: one group per friend `{1 hex account id, 2 [{2 user}]}`, and
-/// `3 Duration` for the client's watchdog.
-pub fn friend_users<'a>(friends: impl IntoIterator<Item = &'a str>) -> Vec<u8> {
+/// `SubscribeFriendUsersResponse` for the user resource `me`: one group per friend `{1 hex account id, 2 [{1 the
+/// friendship's name, 2 user, 3 hex account id, 4 flags}]}`, and `3 Duration` for the client's watchdog. The flags say
+/// that presence goes both ways (2 and 3): without them a game may show the friend as one that has no presence.
+pub fn friend_users<'a>(me: &str, friends: impl IntoIterator<Item = &'a str>) -> Vec<u8> {
     let mut m = Msg::new();
     for user in friends {
         let uid = crate::users::tail(user);
-        let group = Msg::new().bytes(1, format!("{:016x}", account_id(uid))).msg(2, &Msg::new().bytes(2, user));
-        m = m.msg(1, &group);
+        let account = format!("{:016x}", account_id(uid));
+        let friend = Msg::new()
+            .bytes(1, format!("{me}/friendUsers/{uid}"))
+            .bytes(2, user)
+            .bytes(3, &account)
+            .msg(4, &Msg::new().varint(2, 1).varint(3, 1));
+        m = m.msg(1, &Msg::new().bytes(1, &account).msg(2, &friend));
     }
     m.msg(3, &wire::seconds(WATCHDOG_SECS)).into_bytes()
 }
@@ -97,6 +103,12 @@ fn timing() -> Msg {
 /// `SubscribePresencesResponse{3: timing}`: re-arms the subscription watchdog.
 pub fn presence_timing() -> Vec<u8> {
     Msg::new().msg(3, &timing()).into_bytes()
+}
+
+/// `SubscribePresencesResponse{2: {}}`: every friend's presence has been named; what follows are changes. A game may
+/// wait for it before it shows its friends.
+pub fn presence_complete() -> Vec<u8> {
+    Msg::new().msg(2, &Msg::new()).into_bytes()
 }
 
 /// `KeepAliveResponse{1: ack}`: lets the client's presence writer continue.
@@ -219,11 +231,19 @@ mod tests {
     fn friend_users_groups_carry_hex_account_ids() {
         let uid = crate::users::ticket_user_id("ana");
         let user = format!("tenants/t/users/{uid}");
-        let m = friend_users([user.as_str()]);
+        let m = friend_users("tenants/t/users/me", [user.as_str()]);
         let group = wire::repeated_bytes(&m, 1).unwrap()[0];
         let hex = wire::str_field(group, 1).unwrap().unwrap();
         assert_eq!(u64::from_str_radix(&hex, 16).unwrap(), account_id(&uid));
         let fu = wire::bytes_field(group, 2).unwrap().unwrap();
+        assert_eq!(wire::str_field(fu, 1).unwrap(), Some(format!("tenants/t/users/me/friendUsers/{uid}")));
         assert_eq!(wire::str_field(fu, 2).unwrap().as_deref(), Some(user.as_str()));
+        assert_eq!(wire::str_field(fu, 3).unwrap(), Some(hex));
+        assert_eq!(wire::bytes_field(fu, 4).unwrap().unwrap(), [0x10, 1, 0x18, 1], "presence both ways");
+    }
+
+    #[test]
+    fn the_end_of_the_presence_list_is_an_empty_field_2() {
+        assert_eq!(presence_complete(), [0x12, 0]);
     }
 }

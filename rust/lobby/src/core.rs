@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, info, warn};
 
+use crate::toyohr;
 use crate::docs::{ChangeKind, Store, Write, WriteRequest};
 use crate::lobbies::{Assignment, ListedLobby, ListedMember, Listing, Lobby, LobbyId, Matchmaker, ModeCounts, Policy, Room, State as LobbyState, StreamKey, Watcher};
 use crate::msgs::{self, Member, SessionView, OP_CURRENT, OP_SUCCEEDED};
@@ -84,6 +85,9 @@ pub const SESSION_GET: &str = "/nn.npln.matchmaking.v1.GameSessionService/GetGam
 pub const SESSION_BATCH_GET: &str = "/nn.npln.matchmaking.v1.GameSessionService/BatchGetGameSessions";
 pub const SESSION_QUERY: &str = "/nn.npln.matchmaking.v1.GameSessionService/QueryGameSessions";
 pub const SESSION_JOIN: &str = "/nn.npln.matchmaking.v1.GameSessionService/JoinGameSession";
+pub const ID_TOKENS: &str = "/nn.npln.matchmaking.v1.GameSessionService/IssueMatchmakingIdToken";
+pub const USER_SESSION_GET: &str = "/nn.npln.matchmaking.v1.GameSessionService/GetUserSession";
+pub const USER_SESSION_LIST: &str = "/nn.npln.matchmaking.v1.GameSessionService/ListUserSessions";
 /// Services newer games have and older ones do not: answered empty/OK and logged, since whether a game's online
 /// flow waits on them is not known.
 pub const STUBS: [&str; 6] = [
@@ -104,6 +108,7 @@ const SEARCH_REFRESH_SECS: f64 = 45.0;
 /// Longest a first SubscribeFriendUsers answer waits for the caller's seat-roster entry.
 const FRIEND_WAIT_SECS: f64 = 20.0;
 
+const GS_PREFIX: &str = "docs/__gs/";
 const GS_FIXED: &str = "docs/__gs/f";
 const US_PREFIX: &str = "docs/__us/";
 
@@ -129,6 +134,8 @@ enum Kind {
     RoomTrack,
     /// The messaging inbox: the opening at half-close, then relayed messages, refreshed like the social streams.
     Inbox,
+    /// Likewise, with a cursor in every message ([`crate::toyohr`]).
+    LobbyInbox,
 }
 
 /// `<PRODUCT>_TRACE_BODIES=1`: every message of every call in hex, for learning a game's traffic on a server of
@@ -156,6 +163,7 @@ fn kind_of(path: &str) -> Kind {
         SUBSCRIBE_FRIEND_USERS => Kind::FriendUsers,
         ROOM_TRACK => Kind::RoomTrack,
         RECV_MESSAGE => Kind::Inbox,
+        toyohr::RECV_MESSAGE => Kind::LobbyInbox,
         p if SUBSCRIPTIONS.contains(&p) => Kind::Subscription,
         _ => Kind::Unary,
     }
@@ -232,6 +240,11 @@ struct State {
     gs_conns: HashMap<ConnId, LobbyId>,
     social: Social,
     social_refreshed: f64,
+    /// Of the messages of every [`Kind::LobbyInbox`].
+    cursor: toyohr::Cursor,
+    /// Messages of users to themselves, by user id, that no [`Kind::LobbyInbox`] of theirs was open for: when, the
+    /// sender, the body.
+    held: HashMap<String, Vec<(f64, String, Vec<u8>)>>,
     /// The set of online players changed: refresh every friend-users stream at the next flush.
     pending_social: bool,
     /// SubscribeFriendUsers streams whose first answer waits for the caller's roster entry, with
@@ -279,6 +292,10 @@ struct State {
     /// Verdicts already logged with the members' host quality, per lobby.
     verdicts_seen: HashMap<LobbyId, f64>,
 }
+
+/// How many of a user's messages to itself wait for its inbox, and how long.
+const HELD_MESSAGES: usize = 4;
+const HELD_SECS: f64 = 30.0;
 
 /// How long an address a user proved itself from still vouches for a bearer-less Gamesync connection.
 const PROVEN_SECS: f64 = 2.0 * TOKEN_TTL_SECS as f64;
@@ -371,6 +388,8 @@ impl Core {
             gs_conns: HashMap::new(),
             social: Social::default(),
             social_refreshed: 0.0,
+            cursor: toyohr::Cursor::default(),
+            held: HashMap::new(),
             pending_social: false,
             friend_wait: HashMap::new(),
             deferred_sends: Sends::new(),
@@ -540,8 +559,20 @@ impl Core {
                 Kind::Subscription => sends.push((key, Out::Message(Vec::new()))),
                 // The game waits for the opening before it makes any other online call.
                 Kind::Inbox => sends.push((key, Out::Message(msgs::inbox_opening()))),
+                Kind::LobbyInbox => {
+                    sends.push((key, Out::Message(toyohr::keep_alive(&s.cursor.next(now)))));
+                    let user = s.caller(key).unwrap_or_default();
+                    for (_, sender, message) in s.held.remove(users::tail(&user)).unwrap_or_default() {
+                        sends.push((key, Out::Message(toyohr::received(&message, &sender, &s.cursor.next(now), now as u64))));
+                    }
+                }
                 Kind::Track => s.track(key, &body, now, &mut sends),
-                Kind::Presences => sends.push((key, Out::Message(s.presence_snapshot(key)))),
+                // The watchdog's time, who is online now, and that this was all of them.
+                Kind::Presences => {
+                    sends.push((key, Out::Message(social::presence_timing())));
+                    sends.push((key, Out::Message(s.presence_snapshot(key))));
+                    sends.push((key, Out::Message(social::presence_complete())));
+                }
                 Kind::FriendUsers if s.friend_wait.contains_key(&key) => {}
                 Kind::FriendUsers => sends.push((key, Out::Message(s.friend_snapshot(key)))),
                 Kind::RoomTrack => s.room_track(key, &body, now, &mut sends),
@@ -1112,14 +1143,12 @@ impl State {
             return;
         }
         let mut after = Sends::new(); // what follows the answer
+        // Services the lobby has an answer for where the rules have none.
+        let asked = path.contains(".leaderboard.")
+            || path.contains(".appconfig.")
+            || matches!(path, GET_STORED | COMMIT_STORED | ISSUE_UPLOAD | ISSUE_ATTACHMENT | BULK_ISSUE_ATTACHMENT);
         let mut game_answer = match self.caller(key) {
-            Some(user)
-                if path.contains(".leaderboard.")
-                    || path.contains(".appconfig.")
-                    || matches!(path, GET_STORED | COMMIT_STORED | ISSUE_UPLOAD | ISSUE_ATTACHMENT | BULK_ISSUE_ATTACHMENT) =>
-            {
-                self.rules.call(path, users::tail(&user), self.users.name(&user), body, now)
-            }
+            Some(user) if asked => self.rules.call(path, users::tail(&user), self.users.name(&user), body, now),
             _ => None,
         };
         let reply = match path {
@@ -1134,6 +1163,7 @@ impl State {
             GS_LIST_DOCUMENTS => Ok(self.list_documents(key, body, now)),
             SEND_MESSAGE => Ok(self.relay_message(key, body, now, sends)),
             SEND_ACK => Ok(self.relay_ack(key, body, now, sends)),
+            toyohr::SEND_MESSAGE | toyohr::SEND_LOBBY_MESSAGE => Ok(self.relay_lobby_message(key, path, body, now, sends)),
             GS_WRITE_DOCUMENTS => self.write_documents(key, body, now, sends),
             MM_CREATE => self.create_ticket(key, body, now, sends),
             MM_CANCEL => {
@@ -1151,15 +1181,17 @@ impl State {
                 self.room_cancel(key, body, now, sends);
                 Ok(Vec::new())
             }
-            ALIAS_CREATE => self.alias_create(key, body, now),
+            ALIAS_CREATE => self.alias_create(key, body, now, sends),
             ALIAS_GET => self.alias_get(key, body, now),
             SESSION_GET => self.session_get(body, now),
             SESSION_BATCH_GET => Ok(self.session_batch_get(key, body, now)),
             SESSION_QUERY => Ok(self.session_query(key, body, now)),
             SESSION_JOIN => self.session_join(key, body, now, sends),
+            ID_TOKENS => self.id_tokens(key, body, now),
+            USER_SESSION_GET | USER_SESSION_LIST => self.user_sessions(key, path, body, now),
             p if game_answer.is_some() => {
                 debug!(path = p, user = %subject, "the game's rules answer");
-                game_answer.take().unwrap().map_err(|(status, why)| Out::status(status, why))
+                game_answer.take().unwrap().map_err(|refused| self.refusal(refused))
             }
             p if STUBS.contains(&p) => {
                 info!(path = p, user = %subject, bytes = body.len(), body = %body.iter().take(64).map(|b| format!("{b:02x}")).collect::<String>(), "stub call");
@@ -1185,9 +1217,20 @@ impl State {
                 }
                 Ok(Vec::new())
             }
+            // Any other service is the game's own: its rules answer, or nobody does.
             // An empty OK is fatal for any answer the game validates with an abort:
             // anything new is refused, and logged so it can be implemented.
             _ => {
+                let user = self.caller(key).filter(|_| !asked);
+                if let Some(answer) = user.and_then(|u| self.rules.call(path, users::tail(&u), self.users.name(&u), body, now)) {
+                    debug!(path, user = %subject, ok = answer.is_ok(), "the game's rules answer");
+                    let end = answer.map(Out::Message).map_err(|refused| self.refusal(refused));
+                    if let Ok(message) = &end {
+                        sends.push((key, message.clone()));
+                    }
+                    sends.push((key, end.err().unwrap_or_else(Out::ok)));
+                    return;
+                }
                 warn!(path, user = %subject, bytes = body.len(), body = %body.iter().take(64).map(|b| format!("{b:02x}")).collect::<String>(), "unimplemented unary call");
                 Err(Out::status(code::UNIMPLEMENTED, "not implemented by this server"))
             }
@@ -1223,9 +1266,58 @@ impl State {
         let mut delivered = 0;
         for recipient in crate::wire::repeated_bytes(body, 2).unwrap_or_default() {
             let Ok(recipient) = std::str::from_utf8(recipient) else { continue };
-            delivered += self.deliver(key, &sender_id, recipient, &received, sends);
+            delivered += self.deliver(key, (Kind::Inbox, self.rules.own_messages_return()), &sender_id, recipient, &received, sends);
         }
         info!(from = %sender_id, kind = %kind, delivered, "message relayed");
+        Vec::new()
+    }
+
+    /// How the rules' refusal of a call is told.
+    fn refusal(&self, (status, why): (u32, String)) -> Out {
+        if status == code::NOT_FOUND && self.rules.detailed_not_found() { Out::not_found(why) } else { Out::status(status, why) }
+    }
+
+    /// `SendMessage {1 sender, 2 repeated recipient, 3 body}` and `SendLobbyMessage {1 sender, 2 lobby, 3 body}` of
+    /// [`crate::toyohr`]: to the recipients' open streams, the sender's own too (at sign-in the game sends itself a
+    /// message and waits for it), or to everyone's that is open for a lobby the sender's own is open for.
+    fn relay_lobby_message(&mut self, key: StreamKey, path: &str, body: &[u8], now: f64, sends: &mut Sends) -> Vec<u8> {
+        let sender = self.caller(key).unwrap_or_default();
+        let sender_id = msgs::user_resource_uid(&sender).unwrap_or("").to_owned();
+        if sender_id.is_empty() {
+            warn!(peer = ?self.streams.get(&key).map(|s| s.peer), "message without a signed-in sender: dropped");
+            return Vec::new();
+        }
+        let message = crate::wire::bytes_field(body, 3).ok().flatten().unwrap_or(&[]);
+        let kind = crate::wire::str_field(message, 3).ok().flatten().unwrap_or_default();
+        let kind: String = kind.chars().filter(|c| c.is_ascii_graphic()).take(60).collect();
+        let received = toyohr::received(message, &sender, &self.cursor.next(now), now as u64);
+        let mut delivered = 0;
+        if path == toyohr::SEND_MESSAGE {
+            for recipient in crate::wire::repeated_bytes(body, 2).unwrap_or_default() {
+                let Ok(recipient) = std::str::from_utf8(recipient) else { continue };
+                let reached = self.deliver(key, (Kind::LobbyInbox, true), &sender_id, recipient, &received, sends);
+                // The game sends itself the message of its sign-in just before it opens the stream it waits for it on.
+                if reached == 0 && users::same_user(users::tail(recipient), &sender_id) {
+                    let held = self.held.entry(sender_id.clone()).or_default();
+                    if held.len() < HELD_MESSAGES {
+                        held.push((now, sender.clone(), message.to_vec()));
+                    }
+                }
+                delivered += reached;
+            }
+        } else {
+            let lobby_of = |b: &[u8]| crate::wire::str_field(b, 2).ok().flatten().filter(|l| !l.is_empty());
+            let lobby = lobby_of(body);
+            let listens = |s: &Stream| s.kind == Kind::LobbyInbox && lobby.is_some() && s.messages.first().and_then(|m| lobby_of(m)) == lobby;
+            if self.streams.values().any(|s| listens(s) && s.user.as_deref() == Some(sender.as_str())) {
+                let to: Vec<StreamKey> = self.streams.iter().filter(|(_, s)| s.user.is_some() && listens(s)).map(|(k, _)| *k).collect();
+                delivered = to.len();
+                sends.extend(to.into_iter().map(|k| (k, Out::Message(received.clone()))));
+            } else {
+                warn!(from = %sender_id, "message to a lobby its sender does not listen to: dropped");
+            }
+        }
+        info!(from = %sender_id, kind = %kind, delivered, "lobby message relayed");
         Vec::new()
     }
 
@@ -1242,15 +1334,15 @@ impl State {
         }
         let request_id = crate::wire::str_field(body, 3).ok().flatten().unwrap_or_default();
         let received = msgs::received_ack(ack, &from, &request_id, now as u64);
-        let delivered = self.deliver(key, &from_id, &to, &received, sends);
+        let delivered = self.deliver(key, (Kind::Inbox, self.rules.own_messages_return()), &from_id, &to, &received, sends);
         debug!(from = %from_id, delivered, "receipt relayed");
         Vec::new()
     }
 
     /// Send `received` to the open inboxes of the user resource `recipient`, as far as the player `sender_id` (whose
-    /// call is `key`) may reach it. Returns how many.
-    fn deliver(&self, key: StreamKey, sender_id: &str, recipient: &str, received: &[u8], sends: &mut Sends) -> usize {
-        let own = self.rules.own_messages_return();
+    /// call is `key`) may reach it. Returns how many. `inbox`: which kind of inbox, and whether the sending client's
+    /// own is one of them.
+    fn deliver(&self, key: StreamKey, (inbox, own): (Kind, bool), sender_id: &str, recipient: &str, received: &[u8], sends: &mut Sends) -> usize {
         // Who may get it: the sender's own other sessions, players it sits with, and its mutual friends.
         let sits_with = |other: &str| self.mm.lobbies.values().any(|l| l.seat(sender_id).is_some() && l.seat(other).is_some());
         let may_reach = |other: &str| users::same_user(other, sender_id) || sits_with(other) || self.are_friends(sender_id, other);
@@ -1267,7 +1359,7 @@ impl State {
         for (k, s) in &self.streams {
             let id = s.user.as_deref().and_then(msgs::user_resource_uid).unwrap_or("");
             // not back to the sending client by default (its "signin" message looks for its other sessions)
-            if s.kind == Kind::Inbox && (own || k.0 != key.0) && !id.is_empty() && id.starts_with(want) && may_reach(id) {
+            if s.kind == inbox && (own || k.0 != key.0) && !id.is_empty() && id.starts_with(want) && may_reach(id) {
                 to.push(*k);
             }
         }
@@ -1768,7 +1860,7 @@ impl State {
         let writer = writer.expect("scope implies writer");
         self.group_writes(&writer, &req.writes, now);
         let lobby = self.lobby_mut(&scope).expect("scope exists");
-        let members = lobby.ussids();
+        let members: Vec<(u32, String)> = lobby.seats.iter().map(|s| (s.ussid, s.uid().to_owned())).collect();
         for write in &req.writes {
             if rules.members_by_user(&lobby.mode) && write.name().strip_prefix(US_PREFIX) == Some(writer.as_str()) {
                 // Its own member document: its attributes are its own, the rest is the server's.
@@ -1782,7 +1874,8 @@ impl State {
                 }
                 continue;
             }
-            let shared = write.name() == crate::lobbies::GS_SHARED && rules.room_properties(&lobby.mode);
+            let shared = (write.name() == crate::lobbies::GS_SHARED && rules.room_properties(&lobby.mode))
+                || (lobby.settings && write.name().starts_with(GS_PREFIX) && write.name() != crate::lobbies::GS_META);
             if shared || !may_write(&*rules, write.name(), &writer, writer_number) {
                 warn!(lobby = %lobby.id, user = %writer, name = %write.name(), "document refused (not the writer's own)");
                 continue;
@@ -1805,15 +1898,19 @@ impl State {
                         warn!(lobby = %lobby.id, user = %writer, %name, too_big, lobby_full, "document refused (size cap)");
                         continue;
                     }
-                    if let Some((doc, kind)) = lobby.docs.update(name, fields.clone(), mask.as_deref(), *exists, Some(&writer), now as u64) {
+                    // A session's settings are changed one by one: what a write leaves out stays.
+                    let settings = lobby.docs.get(name).filter(|_| lobby.settings && name == crate::lobbies::GS_META).map(|old| changed(&old.fields, &fields));
+                    let mask = mask.as_deref().filter(|_| settings.is_none());
+                    let fields = settings.unwrap_or(fields);
+                    if let Some((doc, kind)) = lobby.docs.update(name, fields.clone(), mask, *exists, Some(&writer), now as u64) {
                         publish(lobby, &doc, kind, sends);
                         // Only of a write that was made: one on a condition may not be.
                         let properties = fields.get("prp").and_then(Value::entries);
-                        if let Some(prp) = properties.filter(|_| name == crate::lobbies::GS_META && rules.room_properties(&lobby.mode)) {
+                        if let Some(prp) = properties.filter(|_| name == crate::lobbies::GS_META && (lobby.settings || rules.room_properties(&lobby.mode))) {
                             if let Some(room) = &mut lobby.room {
                                 room.attributes = prp.encode().into_bytes();
                             }
-                            let copy = Fields::new().with("prp", Value::Map(prp.clone()));
+                            let copy = if lobby.settings { fields.clone() } else { Fields::new().with("prp", Value::Map(prp.clone())) };
                             if let Some((doc, kind)) = lobby.docs.update(crate::lobbies::GS_SHARED, copy, None, None, None, now as u64) {
                                 publish(lobby, &doc, kind, sends);
                             }
@@ -1827,7 +1924,7 @@ impl State {
                         info!(lobby = %lobby.id, user = %writer, state = lobby.state.as_str(), participation_closed = lobby.participation_closed(),
                               fields = ?fields, "participation flag written");
                     }
-                    let made = lobby.rules.on_write(name, &fields, &members, now);
+                    let made = lobby.rules.on_member_write(&writer, name, &fields, &members, now);
                     if !made.is_empty() {
                         info!(lobby = %lobby.id, documents = made.len(), after = %name, "the game's rules answered a write");
                         publish_made(lobby, made, now, sends);
@@ -2126,7 +2223,7 @@ impl State {
     fn refuse_trackers(&mut self, id: uuid::Uuid, status: u32, sends: &mut Sends) {
         if let Some(t) = self.mm.tickets.get_mut(&id) {
             for k in t.trackers.drain() {
-                sends.push((k, Out::End { grpc_status: status, message: None }));
+                sends.push((k, Out::End { grpc_status: status, message: None, details: None }));
             }
         }
     }
@@ -2155,6 +2252,11 @@ impl State {
         self.settle_teams(a.lobby, now);
         if !a.late {
             self.choose_host(a.lobby, now);
+            if let Some(l) = self.mm.lobbies.get_mut(&a.lobby).filter(|l| l.settings) {
+                l.settings_documents(now as u64).into_iter().for_each(|d| {
+                    l.docs.put(d);
+                });
+            }
         }
         let Some(lobby) = self.mm.lobbies.get(&a.lobby) else { return };
         let members: Vec<(String, Vec<u8>)> = lobby
@@ -2164,7 +2266,8 @@ impl State {
             .collect();
         let member_refs: Vec<Member<'_>> = members.iter().map(|(u, p)| Member { user: u, player: p }).collect();
         let gamesync = (self.cfg.gamesync_host.as_str(), self.cfg.gamesync_port);
-        let size = self.rules.sized_assignment(lobby.game).then(|| (lobby.maxu(&self.mm.policy), members.len()));
+        let size = (lobby.settings || self.rules.sized_assignment(lobby.game)).then(|| (lobby.maxu(&self.mm.policy), members.len()));
+        let attributes = lobby.attributes();
         let mut done = Vec::new();
         for tid in &a.recipients {
             let Some(t) = self.mm.tickets.get(tid) else { continue };
@@ -2177,6 +2280,7 @@ impl State {
                 &member_refs,
                 gamesync,
                 size,
+                if lobby.settings { &attributes } else { &[] },
                 now as u64,
             );
             for k in &t.trackers {
@@ -2210,6 +2314,7 @@ impl State {
                     publish(lobby, &doc, ChangeKind::Added, sends);
                 }
             }
+            publish_count(lobby, now, sends);
         }
     }
 
@@ -2273,7 +2378,7 @@ impl State {
     /// not. The game maps this list onto its system friend list once, from the first message, so
     /// a friend who signs in later must already be in it; presence says who is online.
     fn friend_snapshot(&self, key: StreamKey) -> Vec<u8> {
-        let Some((me, user)) = self.caller_uid(key) else { return social::friend_users([]) };
+        let Some((me, user)) = self.caller_uid(key) else { return social::friend_users("", []) };
         let mut ids: std::collections::BTreeSet<&str> = self.conn_user.values()
             .chain(self.streams.values().filter_map(|s| s.user.as_ref()))
             .map(|u| users::tail(u))
@@ -2290,7 +2395,7 @@ impl State {
         let tenant = users::tenant(&user);
         let list: Vec<String> = ids.into_iter().map(|uid| format!("{tenant}/users/{uid}")).collect();
         debug!(user = %me, friends = list.len(), "friend users");
-        social::friend_users(list.iter().map(String::as_str))
+        social::friend_users(&user, list.iter().map(String::as_str))
     }
 
     fn presence_snapshot(&self, key: StreamKey) -> Vec<u8> {
@@ -2370,6 +2475,7 @@ impl State {
             .collect();
         let refs: Vec<Member<'_>> = members.iter().map(|(u, p)| Member { user: u, player: p }).collect();
         let room = lobby.room.as_ref();
+        let attributes = lobby.attributes();
         msgs::game_session(&SessionView {
             tenant,
             lobby: &lobby.id.to_string(),
@@ -2377,7 +2483,7 @@ impl State {
             capacity: lobby.capacity,
             joinable: self.takes_players(lobby, 1, now),
             password: room.is_some_and(|r| !r.password.is_empty()),
-            attributes: room.map_or(&[][..], |r| &r.attributes),
+            attributes: &attributes,
             members: &refs,
             gamesync: (&self.cfg.gamesync_host, self.cfg.gamesync_port),
             now: now as u64,
@@ -2417,7 +2523,11 @@ impl State {
         self.deferred_sends.extend(sends);
         let ussid = self.users.number(&uid);
         let creation = uuid::Uuid::new_v4();
-        let room = Room { password: req.password, attributes: self.rules.room_attributes(&req.mode, req.attributes), creation_ticket: creation, ..Default::default() };
+        let mut attributes = self.rules.room_attributes(&req.mode, req.attributes);
+        if self.rules.session_settings(&req.mode) {
+            attributes = crate::lobbies::with_config(&attributes, &req.mode, "");
+        }
+        let room = Room { password: req.password, attributes, creation_ticket: creation, ..Default::default() };
         let player = req.players.first().cloned().unwrap_or_default();
         let game = self.rules.build_of(&player);
         self.note_game(&uid, game);
@@ -2430,6 +2540,11 @@ impl State {
                 for name in [crate::lobbies::GS_META, crate::lobbies::GS_SHARED] {
                     l.docs.put(Document::new(name, Fields::new().with("prp", prp.clone()), now as u64));
                 }
+            }
+            if l.settings {
+                l.settings_documents(now as u64).into_iter().for_each(|d| {
+                    l.docs.put(d);
+                });
             }
             room_order(l, "room created");
         }
@@ -2471,7 +2586,7 @@ impl State {
     }
 
     /// The Room ID: six digits, unique among live rooms, stable per room.
-    fn alias_create(&mut self, key: StreamKey, body: &[u8], now: f64) -> Result<Vec<u8>, Out> {
+    fn alias_create(&mut self, key: StreamKey, body: &[u8], now: f64, sends: &mut Sends) -> Result<Vec<u8>, Out> {
         let session = crate::wire::bytes_field(body, 2).ok().flatten().unwrap_or_default();
         let lobby_id = msgs::resource_id(session, 2).and_then(|id| uuid::Uuid::parse_str(&id).ok())
             .ok_or_else(|| Out::status(code::INVALID_ARGUMENT, "no game session"))?;
@@ -2492,7 +2607,19 @@ impl State {
             }
         });
         info!(lobby = %lobby_id, room_id = %alias, "room id");
-        Ok(msgs::short_alias(&tenant, alias, &lobby_id.to_string(), now as u64))
+        let answer = msgs::short_alias(&tenant, alias, &lobby_id.to_string(), now as u64);
+        if lobby.settings {
+            room.attributes = crate::lobbies::with_config(&room.attributes, &lobby.mode, alias);
+            let prp = Value::Map(Fields::decode(&room.attributes).unwrap_or_default());
+            for name in [crate::lobbies::GS_META, crate::lobbies::GS_SHARED] {
+                let mut fields = lobby.docs.get(name).map(|d| d.fields.clone()).unwrap_or_default();
+                fields.set("prp", prp.clone());
+                let doc = Document::new(name, fields, now as u64);
+                let kind = lobby.docs.put(doc.clone());
+                publish(lobby, &doc, kind, sends);
+            }
+        }
+        Ok(answer)
     }
 
     /// The room with a Room ID, whatever the caller's build: the build the lobby remembers for a user is the last one
@@ -2562,6 +2689,50 @@ impl State {
         out.into_bytes()
     }
 
+    /// `IssueMatchmakingIdToken {1 session, 2 repeated user, 3 repeated delegation token}`: the matched players the
+    /// caller may speak for, itself and those whose token it has, in a session they sit in.
+    fn id_tokens(&self, key: StreamKey, body: &[u8], now: f64) -> Result<Vec<u8>, Out> {
+        let user = self.caller(key).ok_or_else(|| Out::status(code::UNAUTHENTICATED, "not signed in"))?;
+        let me = users::tail(&user);
+        let lobby = self.lobby_by_name(body, 1).ok_or_else(|| Out::status(code::NOT_FOUND, "no such game session"))?;
+        let texts = |field| crate::wire::repeated_bytes(body, field).unwrap_or_default().into_iter().filter_map(|b| std::str::from_utf8(b).ok());
+        let agreed: Vec<&str> = texts(3).filter_map(|t| self.groups.delegated(t, me, now)).collect();
+        let mut asked: Vec<&str> = texts(2).map(|u| if users::tail(u) == "current" { me } else { users::tail(u) }).take(caps::BATCH_NAMES).collect();
+        if asked.is_empty() {
+            asked.push(me);
+        }
+        let tenant = users::tenant(&user);
+        let name = msgs::session_name(tenant, &lobby.id.to_string());
+        let mut out = crate::wire::Msg::new();
+        for who in asked {
+            if who != me && !agreed.iter().any(|a| users::same_user(a, who)) {
+                return Err(Out::status(code::PERMISSION_DENIED, "this player did not agree"));
+            }
+            let seat = lobby.seat(who).ok_or_else(|| Out::status(code::NOT_FOUND, "not in this game session"))?;
+            let player = self.mm.tickets.get(&seat.ticket).map(|t| t.player.clone()).unwrap_or_default();
+            out = out.msg(1, &msgs::matched_player(&name, &Member { user: &seat.user, player: &player }));
+        }
+        Ok(out.msg(2, &self.session_view_msg(lobby, tenant, now)).into_bytes())
+    }
+
+    /// `GetUserSession {1 "<session>/userSessions/<user>"}` and `ListUserSessions {1 session}`: members of a session,
+    /// for one of them.
+    fn user_sessions(&self, key: StreamKey, path: &str, body: &[u8], now: f64) -> Result<Vec<u8>, Out> {
+        let none = || Out::status(code::NOT_FOUND, "no such user session");
+        let me = self.caller(key).ok_or_else(|| Out::status(code::UNAUTHENTICATED, "not signed in"))?;
+        let name = crate::wire::str_field(body, 1).ok().flatten().unwrap_or_default();
+        let (session, who) = name.split_once("/userSessions/").map_or((name.as_str(), None), |(s, w)| (s, Some(w)));
+        let lobby = uuid::Uuid::parse_str(users::tail(session)).ok().and_then(|id| self.mm.lobbies.get(&id)).ok_or_else(none)?;
+        lobby.seat(users::tail(&me)).ok_or_else(none)?;
+        let session = msgs::session_name(users::tenant(&me), &lobby.id.to_string());
+        let view = |user: &str| msgs::user_session(&session, user, now as u64);
+        if path == USER_SESSION_LIST {
+            return Ok(lobby.seats.iter().fold(crate::wire::Msg::new(), |m, s| m.msg(1, &view(&s.user))).into_bytes());
+        }
+        let seat = who.and_then(|w| lobby.seat(if w == "current" { users::tail(&me) } else { w })).ok_or_else(none)?;
+        Ok(view(&seat.user).into_bytes())
+    }
+
     fn session_join(&mut self, key: StreamKey, body: &[u8], now: f64, sends: &mut Sends) -> Result<Vec<u8>, Out> {
         let user = self.caller(key).ok_or_else(|| Out::status(code::UNAUTHENTICATED, "not signed in"))?;
         let req = msgs::parse_join(body).ok_or_else(|| Out::status(code::INVALID_ARGUMENT, "invalid join request"))?;
@@ -2608,6 +2779,8 @@ impl State {
                 let doc = member_document(&*self.rules, &lobby.mode, seat, &lobby_id.to_string(), now as u64);
                 publish(lobby, &doc, ChangeKind::Added, sends);
             }
+            let lobby = self.mm.lobbies.get_mut(&lobby_id).expect("exists");
+            publish_count(lobby, now, sends);
             let (since_verdict, since_event_start) = lobby.event_timing(now);
             info!(lobby = %lobby_id, user = %uid, players = lobby.players(), state = state.as_str(), since_verdict = %since_verdict,
                   since_event_start = %since_event_start, "joined by id");
@@ -2745,6 +2918,7 @@ impl State {
                 // reaction to a changed fixed document mid-session is unknown.
             }
             lobby.refresh_state(now);
+            publish_count(lobby, now, sends);
             release_pending(lobby, sends);
         }
     }
@@ -2989,6 +3163,7 @@ impl State {
         self.serve_waiting(now, &mut sends);
         if now - self.swept >= 60.0 {
             self.swept = now;
+            self.held.retain(|_, held| held.iter().any(|(at, ..)| now - at < HELD_SECS));
             self.limiter.sweep(now);
             // Floods that stopped with no call since, such as a player who quit while flooding.
             for (subject, e) in self.flood.sweep(now) {
@@ -3018,6 +3193,7 @@ impl State {
                     // Any message re-arms the inbox's watchdog; an empty one carries nothing to act on. Not before
                     // the opening, which answers the client's half-close.
                     Kind::Inbox if !s.messages.is_empty() => sends.push((*k, Out::Message(Vec::new()))),
+                    Kind::LobbyInbox if !s.messages.is_empty() => sends.push((*k, Out::Message(toyohr::keep_alive(&self.cursor.next(now))))),
                     _ => {}
                 }
             }
@@ -3041,6 +3217,28 @@ fn publish(lobby: &Lobby, doc: &Document, kind: ChangeKind, sends: &mut Sends) {
     for w in lobby.watchers.iter().filter(|w| crate::docs::covers(&w.target, &doc.name)) {
         sends.push((w.stream, Out::Message(msgs::change(&w.session, w.target_id, kind, doc))));
     }
+}
+
+/// Tell how many are in `lobby` now, where it says so ([`GameRules::session_settings`]).
+fn publish_count(lobby: &mut Lobby, now: f64, sends: &mut Sends) {
+    if lobby.settings && !lobby.seats.is_empty() {
+        let doc = lobby.count_document(now as u64);
+        let kind = lobby.docs.put(doc.clone());
+        publish(lobby, &doc, kind, sends);
+    }
+}
+
+/// `old` with what a write `new` says; of its attributes (`prp`) likewise.
+fn changed(old: &Fields, new: &Fields) -> Fields {
+    let mut out = old.clone();
+    for (key, value) in &new.0 {
+        let value = match (key.as_str(), old.get(key).and_then(Value::entries), value.entries()) {
+            ("prp", Some(old), Some(new)) => Value::Map(changed(old, new)),
+            _ => value.clone(),
+        };
+        out.set(key, value);
+    }
+    out
 }
 
 /// Store the documents the game's session rules made, as the server's, and tell the listeners.
@@ -3216,8 +3414,21 @@ fn user_session_document(name: &str, uid: &str, ussid: u32, upcsid: u64, team: O
 }
 
 /// `__gs/f`: gsid, addr, p (NAT probe port), mcn (mesh creator),
-/// maxu, rs (shared random bytes).
+/// maxu, rs (shared random bytes). A session that says its settings ([`GameRules::session_settings`]) names itself
+/// plainly, its config in `mcn` and its tenant.
 fn fixed_document(lobby: &Lobby, cfg: &CoreConfig, policy: &Policy, now: u64) -> Document {
+    if lobby.settings {
+        let tenant = lobby.seats.first().map_or("", |s| users::tail(users::tenant(&s.user)));
+        let fields = Fields::new()
+            .with("gsid", Value::str(lobby.id.to_string()))
+            .with("addr", Value::str(&cfg.public_host))
+            .with("p", Value::Int(cfg.nat_port.into()))
+            .with("mcn", Value::str(&lobby.mode))
+            .with("maxu", Value::Int(lobby.maxu(policy).into()))
+            .with("rs", Value::Bytes(lobby.secret.to_vec()))
+            .with("tid", Value::str(tenant));
+        return Document::new(GS_FIXED, fields, now);
+    }
     let fields = Fields::new()
         .with("gsid", Value::str(format!("gs-{}", lobby.id)))
         .with("addr", Value::str(&cfg.public_host))

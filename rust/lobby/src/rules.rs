@@ -42,6 +42,12 @@ pub trait GameRules: Send + Sync + 'static {
         None
     }
 
+    /// Whether a NOT_FOUND of these rules' ([`Self::call`]) carries the detail the game's own services give it
+    /// ([`crate::Out::not_found`]). A game that looks for it asks again without end when it is missing.
+    fn detailed_not_found(&self) -> bool {
+        false
+    }
+
     /// Whether a message a client sends to its own user comes back to that client too, as to the user's other devices.
     /// A game that waits for a receipt of it (`SendAck`, which its own inbox answers) needs this; others take it for
     /// a second device signed in.
@@ -228,6 +234,16 @@ pub trait GameRules: Send + Sync + 'static {
         false
     }
 
+    /// Whether sessions of `mode` say what the services themselves say of one: the config they were made with and
+    /// their Room ID, among their attributes (`_BaseConfigName`, `_AliasSuffix`), and their settings, counts, lifetime
+    /// and password in documents of their own (`docs/__gs/m`, `s`, `r`, `n`, `ck`), with the config as `mcn` of
+    /// `docs/__gs/f`. Matchmade ones then show their attributes too. The members may write `m`; the rest is the
+    /// server's. With this, [`Self::room_properties`] holds as well.
+    fn session_settings(&self, mode: &str) -> bool {
+        let _ = mode;
+        false
+    }
+
     /// Whether a room of `mode` takes new players by `meta`, its session document (`docs/__gs/m`) as the game last
     /// wrote it: a game that shuts its rooms during a match says so there. A shut room is in no search's answer, and
     /// the list of live lobbies shows it as in a match.
@@ -290,7 +306,8 @@ pub trait GameRules: Send + Sync + 'static {
     // ---- other services ---------------------------------------------------------------------
 
     /// The game's answer to a unary call the lobby leaves to it: the leaderboard's, the application config's
-    /// and one stored document's ([`crate::leaderboard`] has their messages). `user`: the signed-in caller's id; `name`:
+    /// one stored document's ([`crate::leaderboard`] has their messages), and that of any service the lobby does not
+    /// know ([`crate::toyohr`] has one's). Runs under the lobby's lock: keep it quick. `user`: the signed-in caller's id; `name`:
     /// its seat ticket's. `Err`: a gRPC status. `None`: the lobby's own answer (an empty OK, or UNIMPLEMENTED).
     fn call(&self, path: &str, user: &str, name: Option<&str>, body: &[u8], now: f64) -> Option<Result<Vec<u8>, (u32, String)>> {
         let _ = (path, user, name, body, now);
@@ -372,6 +389,14 @@ pub trait SessionRules: Send + std::fmt::Debug {
     fn on_write(&mut self, name: &str, fields: &Fields, members: &[u32], now: f64) -> Vec<Document> {
         let _ = (name, fields, members, now);
         Vec::new()
+    }
+
+    /// As [`Self::on_write`], with who wrote it (its user id) and the members' (number, user id), for a game whose
+    /// documents name users. By default: [`Self::on_write`].
+    fn on_member_write(&mut self, writer: &str, name: &str, fields: &Fields, members: &[(u32, String)], now: f64) -> Vec<Document> {
+        let _ = writer;
+        let numbers: Vec<u32> = members.iter().map(|m| m.0).collect();
+        self.on_write(name, fields, &numbers, now)
     }
 
     /// A member asks for an official round of the session (Gamesync `CreateRound`): its name and the documents that

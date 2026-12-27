@@ -484,7 +484,7 @@ fn a_game_may_have_its_cancelled_searches_end_with_a_status() {
         }
     }
     let w = World::with_rules(CoreConfig::default(), Policy::default(), Arc::new(Status));
-    let ended = [Out::End { grpc_status: 1, message: None }];
+    let ended = [Out::End { grpc_status: 1, message: None, details: None }];
     let mut a = sign_in(&w, &dev_ticket("ana"));
     search(&w, &mut a, "versus");
     let mut replaced = a.track.take().unwrap();
@@ -1663,7 +1663,7 @@ fn a_game_claiming_another_name_is_banned_and_dropped_at_once() {
     assert!(get(&w, &ana, &ps).is_none());
     // Its streams ended, its tokens are dead, the name and the address can't sign in.
     let ended = drain(&mut bia.kus.as_mut().unwrap().1);
-    assert!(ended.iter().any(|o| matches!(o, Out::End { grpc_status: BANNED, message: Some(m) } if *m == lobby::ban_message())), "{ended:?}");
+    assert!(ended.iter().any(|o| matches!(o, Out::End { grpc_status: BANNED, message: Some(m), .. } if *m == lobby::ban_message())), "{ended:?}");
     let player = Msg::new().bytes(1, "tenants/current/users/current").bytes(2, "attrs");
     let ticket = Msg::new().msg(2, &Msg::new().bytes(2, "tenants/current/matchmakingConfigs/versus").msg(4, &player)).into_bytes();
     assert_eq!(w.unary(bia.conn, CREATE, Some(&bia.token), &ticket), Err(BANNED));
@@ -2576,4 +2576,210 @@ fn searches_that_want_the_same_meet_and_the_others_time_out() {
     let upload = w.unary(a.conn, lobby::leaderboard::ISSUE_UPLOAD, Some(&a.token), &[]).unwrap();
     assert_eq!(upload, a.uid.as_bytes());
     assert!(w.unary(a.conn, lobby::leaderboard::ISSUE_ATTACHMENT, Some(&a.token), &[]).is_err());
+}
+
+/// The game with services of its own (`toyohr`): it signs in, opens its messages and sends itself one, which it waits
+/// for, under the 31 characters it keeps of its user id. What the lobby does not know its rules answer.
+#[test]
+fn a_game_with_services_of_its_own_gets_its_messages_and_its_rules_answers() {
+    use lobby::toyohr::{GET_VIOLATION, RECV_MESSAGE, SEND_LOBBY_MESSAGE, SEND_MESSAGE, VS_SCHEDULES};
+    struct Own;
+    impl GameRules for Own {
+        fn user_id(&self, _tenant: &str, id: &str) -> String {
+            id[..31].to_owned()
+        }
+        fn detailed_not_found(&self) -> bool {
+            true
+        }
+        fn call(&self, path: &str, user: &str, _name: Option<&str>, _body: &[u8], _now: f64) -> Option<Result<Vec<u8>, (u32, String)>> {
+            match path {
+                VS_SCHEDULES => Some(Ok(user.as_bytes().to_vec())),
+                GET_VIOLATION => Some(Err((5, "none".into()))),
+                _ => None,
+            }
+        }
+    }
+    let w = World::with_rules(CoreConfig::default(), Policy::default(), Arc::new(Own));
+    let (ana, bia, cai) = (sign_in(&w, &dev_ticket("Ana")), sign_in(&w, &dev_ticket("Bia")), sign_in(&w, &dev_ticket("Cai")));
+
+    // Nobody is a friend of anybody's here (without a roster everyone would be).
+    let alone = |name: &str| lobby::RosterEntry { session_id: String::new(), name: name.into(), alive: true, friends: vec![] };
+    w.core.roster(vec![alone("Ana"), alone("Bia"), alone("Cai")]);
+
+    assert_eq!(w.unary(ana.conn, VS_SCHEDULES, Some(&ana.token), &[]).unwrap(), ana.uid.as_bytes());
+    let (_, mut refused) = w.call(ana.conn, GET_VIOLATION, Some(&ana.token), Some(&[]), true);
+    let [Out::End { grpc_status: 5, details: Some(details), .. }] = &drain(&mut refused)[..] else { panic!("NOT_FOUND with its detail") };
+    let any = wire::bytes_field(details, 3).unwrap().unwrap();
+    assert_eq!(wire::str_field(wire::bytes_field(any, 2).unwrap().unwrap(), 1).unwrap().unwrap().len(), 32, "a trace id");
+    assert_eq!(w.unary(ana.conn, "/nn.npln.toyohr.v1.Replay/ResolveReplayCode", Some(&ana.token), &[]), Err(12));
+
+    // {1 user, 2 lobby}
+    let open = |p: &Player, lobby: &str| {
+        let ask = Msg::new().bytes(1, "tenants/current/users/current");
+        let ask = if lobby.is_empty() { ask } else { ask.bytes(2, lobby) };
+        w.call(p.conn, RECV_MESSAGE, Some(&p.token), Some(&ask.0), true).1
+    };
+    let cursor = |m: &[u8], kind: u32, field: u32| wire::str_field(wire::bytes_field(m, kind).unwrap().unwrap(), field).unwrap().unwrap();
+    let body = Msg::new().bytes(1, "r1").bytes(3, "Login");
+    let send = Msg::new().bytes(1, "tenants/current/users/current").bytes(2, format!("tenants/current/users/{}", ana.uid)).msg(3, &body);
+    // The game sends it 3 ms before it opens the stream it waits for it on (2026-12-27). A stranger's does not wait.
+    w.unary(cai.conn, SEND_MESSAGE, Some(&cai.token), &send.0).unwrap();
+    w.unary(ana.conn, SEND_MESSAGE, Some(&ana.token), &send.0).unwrap();
+    let (mut a, mut b) = (open(&ana, ""), open(&bia, ""));
+    let opening = messages(&mut a);
+    assert_eq!(opening.len(), 2, "the opening, then its message");
+    assert!(cursor(&opening[1], 1, 4) > cursor(&opening[0], 2, 2));
+    let _ = messages(&mut b);
+    w.unary(ana.conn, SEND_MESSAGE, Some(&ana.token), &send.0).unwrap();
+    let got = messages(&mut a);
+    assert_eq!(got.len(), 1, "its own message, once, on its own connection");
+    let m = wire::bytes_field(&got[0], 1).unwrap().unwrap();
+    assert_eq!((wire::bytes_field(m, 1).unwrap().unwrap(), wire::str_field(m, 2).unwrap().unwrap()), (&body.0[..], ana.user.clone()));
+    assert!(cursor(&got[0], 1, 4) > cursor(&opening[0], 2, 2), "later than the opening");
+    assert!(messages(&mut b).is_empty());
+    // a stranger's message goes nowhere
+    w.unary(cai.conn, SEND_MESSAGE, Some(&cai.token), &send.0).unwrap();
+    assert!(messages(&mut a).is_empty());
+
+    // Kept alive well before the 60 s it announces.
+    w.advance(21.0);
+    assert_eq!(wire::bytes_field(wire::bytes_field(&messages(&mut a)[0], 2).unwrap().unwrap(), 1).unwrap().unwrap(), wire::seconds(60).0);
+
+    // A lobby's messages go to those who listen to it, and only one of them sends any.
+    let (mut a, mut b) = (open(&ana, "tenants/current/lobbies/l"), open(&bia, "tenants/current/lobbies/l"));
+    let _ = (messages(&mut a), messages(&mut b));
+    let say = Msg::new().bytes(2, "tenants/current/lobbies/l").msg(3, &body);
+    w.unary(ana.conn, SEND_LOBBY_MESSAGE, Some(&ana.token), &say.0).unwrap();
+    assert_eq!((messages(&mut a).len(), messages(&mut b).len()), (1, 1));
+    w.unary(cai.conn, SEND_LOBBY_MESSAGE, Some(&cai.token), &say.0).unwrap();
+    assert_eq!((messages(&mut a).len(), messages(&mut b).len()), (0, 0));
+}
+
+/// A game whose sessions say of themselves what the services say, with matches of two and a word for each writer.
+#[derive(Debug)]
+struct Spoken;
+impl GameRules for Spoken {
+    fn session_settings(&self, _mode: &str) -> bool {
+        true
+    }
+    fn members_by_user(&self, _mode: &str) -> bool {
+        true
+    }
+    fn numbers_by_session(&self, _mode: &str) -> bool {
+        true
+    }
+    fn room_open(&self, _mode: &str, meta: &Fields) -> bool {
+        meta.get("cp") != Some(&Value::Bool(false))
+    }
+    fn match_group(&self, mode: &str, _attributes: &Fields) -> Option<lobby::rules::MatchGroup> {
+        (mode == "battle").then(|| lobby::rules::MatchGroup { key: String::new(), players: 2 })
+    }
+    fn session(&self, _lobby: &str, _mode: &str, _build: Option<&'static str>) -> Box<dyn SessionRules> {
+        Box::new(Writers)
+    }
+}
+#[derive(Debug)]
+struct Writers;
+impl SessionRules for Writers {
+    fn on_member_write(&mut self, writer: &str, name: &str, _fields: &Fields, members: &[(u32, String)], now: f64) -> Vec<Document> {
+        if name != "docs/Ask" {
+            return Vec::new();
+        }
+        let users = members.iter().map(|(n, u)| Value::str(format!("{n}:{u}"))).collect();
+        vec![Document::new("docs/Answer", Fields::new().with("writer", Value::str(writer)).with("members", Value::List(users)), now as u64)]
+    }
+}
+
+#[test]
+fn a_session_says_its_settings_its_counts_and_who_is_in_it() {
+    let w = World::with_rules(CoreConfig::default(), Policy::default(), Arc::new(Spoken));
+    let (mut ana, mut bia, cai) = (sign_in(&w, &dev_ticket("Ana")), sign_in(&w, &dev_ticket("Bia")), sign_in(&w, &dev_ticket("Cai")));
+    let (session, created) = create_room_with(&w, &ana, "room", &Fields::new().with("rule", Value::Int(1)));
+    let shown = |gs: &[u8]| Fields::decode(wire::bytes_field(gs, 11).unwrap().unwrap()).unwrap();
+    assert_eq!(shown(&created), Fields::new().with("rule", Value::Int(1)).with("_BaseConfigName", Value::str("room")).with("_AliasSuffix", Value::str("")));
+    join_session(&w, &mut ana);
+
+    // Its documents: the settings twice, the counts, the config and its own plain id.
+    let doc = |p: &Player, name: &str| get(&w, p, &format!("docs/__gs/{name}")).unwrap_or_else(|| panic!("{name}"));
+    let f = doc(&ana, "f");
+    assert_eq!((f.get("mcn"), f.get("gsid").and_then(Value::as_str)), (Some(&Value::str("room")), session.rsplit('/').next()));
+    assert_eq!(f.get("tid"), Some(&Value::str("t-test")));
+    assert_eq!((doc(&ana, "m"), doc(&ana, "r").get("ipc")), (doc(&ana, "s"), Some(&Value::Int(1))));
+    let _ = (doc(&ana, "n"), doc(&ana, "ck"));
+
+    // Its Room ID is among its attributes from when it has one.
+    let ask = Msg::new().bytes(1, "tenants/current").msg(2, &Msg::new().bytes(2, &session));
+    let alias = w.unary(ana.gs_conn, &format!("{GSS}CreateGameSessionShortAlias"), Some(&ana.token), &ask.0).unwrap();
+    let alias = wire::str_field(&alias, 1).unwrap().unwrap().rsplit('/').next().unwrap().to_owned();
+    let prp = |name: &str| doc(&ana, name).get("prp").and_then(Value::entries).unwrap().clone();
+    assert_eq!((prp("m").get("_AliasSuffix"), prp("s").get("_AliasSuffix")), (Some(&Value::str(&alias)), Some(&Value::str(&alias))));
+
+    // A member changes one setting: the rest stays, and the server's copy follows. The other documents are the server's.
+    write(&w, &ana, "docs/__gs/m", Fields::new().with("prp", Value::Map(Fields::new().with("rule", Value::Int(2)))), None);
+    assert_eq!((prp("s").get("rule"), prp("s").get("_AliasSuffix"), doc(&ana, "s").get("cp")), (Some(&Value::Int(2)), Some(&Value::str(&alias)), Some(&Value::Bool(true))));
+    for name in ["s", "r", "f", "ck"] {
+        let before = doc(&ana, name);
+        write(&w, &ana, &format!("docs/__gs/{name}"), Fields::new().with("ipc", Value::Int(9)), None);
+        assert_eq!(doc(&ana, name), before, "{name}");
+    }
+
+    // Another joins: it reads the changed attributes, and the count goes up, then down.
+    let joined = join_room(&w, &bia, &session).unwrap();
+    assert_eq!((shown(&joined).get("rule"), shown(&joined).get("_AliasSuffix")), (Some(&Value::Int(2)), Some(&Value::str(&alias))));
+    join_session(&w, &mut bia);
+    assert_eq!(doc(&ana, "r").get("ipc"), Some(&Value::Int(2)));
+
+    // The rules hear who wrote, and who is there by number and user.
+    write(&w, &bia, "docs/Ask", Fields::new(), None);
+    let answer = get(&w, &ana, "docs/Answer").unwrap();
+    assert_eq!(answer.get("writer"), Some(&Value::str(&bia.uid)));
+    assert_eq!(answer.get("members"), Some(&Value::List(vec![Value::str(format!("1:{}", ana.uid)), Value::str(format!("2:{}", bia.uid))])));
+
+    // Who is in it, for its members only.
+    let list = "/nn.npln.matchmaking.v1.GameSessionService/ListUserSessions";
+    let one = "/nn.npln.matchmaking.v1.GameSessionService/GetUserSession";
+    let named = Msg::new().bytes(1, &session);
+    let all = w.unary(ana.conn, list, Some(&ana.token), &named.0).unwrap();
+    let users: Vec<_> = wire::repeated_bytes(&all, 1).unwrap().into_iter().map(|m| wire::str_field(m, 2).unwrap().unwrap()).collect();
+    assert_eq!(users, [ana.user.clone(), bia.user.clone()]);
+    let of = |who: &str| Msg::new().bytes(1, format!("{session}/userSessions/{who}"));
+    let got = w.unary(ana.conn, one, Some(&ana.token), &of(&bia.uid).0).unwrap();
+    assert_eq!(wire::str_field(&got, 2).unwrap(), Some(bia.user.clone()));
+    assert_eq!(w.unary(ana.conn, one, Some(&ana.token), &of(&cai.uid).0), Err(5));
+    assert_eq!(w.unary(cai.conn, list, Some(&cai.token), &named.0), Err(5), "a stranger learns nothing");
+
+    // A token for the matched player: for itself, and for another only with its consent.
+    let id_token = "/nn.npln.matchmaking.v1.GameSessionService/IssueMatchmakingIdToken";
+    let mine = w.unary(ana.conn, id_token, Some(&ana.token), &named.0).unwrap();
+    assert_eq!(wire::str_field(wire::repeated_bytes(&mine, 1).unwrap()[0], 3).unwrap(), Some(ana.uid.clone()));
+    let with = Msg::new().bytes(1, &session).bytes(2, &ana.user).bytes(2, &bia.user);
+    assert_eq!(w.unary(ana.conn, id_token, Some(&ana.token), &with.0), Err(7));
+    let agreed = with.bytes(3, delegation_token(&w, &bia, &ana.user));
+    let both = w.unary(ana.conn, id_token, Some(&ana.token), &agreed.0).unwrap();
+    assert_eq!(wire::repeated_bytes(&both, 1).unwrap().len(), 2);
+    assert_eq!(w.unary(cai.conn, id_token, Some(&cai.token), &named.0), Err(5));
+
+    w.core.connection_closed(bia.gs_conn);
+    w.advance(6.0);
+    assert_eq!(doc(&ana, "r").get("ipc"), Some(&Value::Int(1)));
+}
+
+/// A matchmade session says the same of itself, in the assignment too.
+#[test]
+fn a_matched_session_says_its_settings_in_its_assignment() {
+    let w = World::with_rules(CoreConfig::default(), Policy::default(), Arc::new(Spoken));
+    let (mut a, mut b) = (sign_in(&w, &dev_ticket("Ana")), sign_in(&w, &dev_ticket("Bia")));
+    search(&w, &mut a, "battle");
+    w.advance(30.0);
+    assert!(drain(a.track.as_mut().unwrap()).iter().all(|o| !matches!(o, Out::End { .. })), "one is no match");
+    search(&w, &mut b, "battle");
+    let assigned = messages(b.track.as_mut().unwrap()).pop().expect("matched when full");
+    let session = wire::bytes_field(&assigned, 7).unwrap().unwrap();
+    let attributes = Fields::decode(wire::bytes_field(session, 11).unwrap().unwrap()).unwrap();
+    assert_eq!(attributes.get("_BaseConfigName"), Some(&Value::str("battle")));
+    assert_eq!(wire::varint_field(session, 3).unwrap(), Some(2));
+    join_session(&w, &mut a);
+    join_session(&w, &mut b);
+    assert_eq!(get(&w, &a, "docs/__gs/f").unwrap().get("mcn"), Some(&Value::str("battle")));
+    assert_eq!(get(&w, &b, "docs/__gs/r").unwrap().get("ipc"), Some(&Value::Int(2)));
 }

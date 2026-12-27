@@ -26,6 +26,7 @@ pub mod rules;
 pub mod social;
 #[cfg(feature = "testkit")]
 pub mod testkit;
+pub mod toyohr;
 pub mod users;
 pub mod value;
 pub mod wire;
@@ -177,16 +178,26 @@ pub struct Call<'a> {
 pub enum Out {
     /// One protobuf message (unframed).
     Message(Vec<u8>),
-    /// Trailers: `grpc-status` (and `grpc-message` when set); ends the stream.
-    End { grpc_status: u32, message: Option<String> },
+    /// Trailers: `grpc-status` (and `grpc-message` and `grpc-status-details-bin` when set); ends the stream.
+    End { grpc_status: u32, message: Option<String>, details: Option<Vec<u8>> },
 }
 
 impl Out {
     pub fn ok() -> Self {
-        Out::End { grpc_status: 0, message: None }
+        Out::End { grpc_status: 0, message: None, details: None }
     }
     pub fn status(code: u32, message: impl Into<String>) -> Self {
-        Out::End { grpc_status: code, message: Some(message.into()) }
+        Out::End { grpc_status: code, message: Some(message.into()), details: None }
+    }
+    /// NOT_FOUND with the detail these services give it: `google.rpc.Status {1 code, 2 message, 3 Any {1 type, 2 value}}`
+    /// of an `NError {1 trace id, 6 which not-found: 0, any, 19 span id}`.
+    pub fn not_found(message: impl Into<String>) -> Self {
+        let message = message.into();
+        let id = || uuid::Uuid::new_v4().simple().to_string();
+        let error = wire::Msg::new().bytes(1, id()).varint(6, 0).bytes(19, &id()[..16]);
+        let any = wire::Msg::new().bytes(1, "type.googleapis.com/nn.npln.errdetails.NError").msg(2, &error);
+        let status = wire::Msg::new().varint(1, u64::from(code::NOT_FOUND)).bytes(2, &message).msg(3, &any);
+        Out::End { grpc_status: code::NOT_FOUND, message: Some(message), details: Some(status.0) }
     }
 }
 

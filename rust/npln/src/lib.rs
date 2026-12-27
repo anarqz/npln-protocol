@@ -33,7 +33,7 @@ impl gateway::Backend for Adapter {
             while let Some(o) = rx.recv().await {
                 let g = match o {
                     lobby::Out::Message(m) => gateway::Out::Message(m),
-                    lobby::Out::End { grpc_status, message } => gateway::Out::End { grpc_status, message },
+                    lobby::Out::End { grpc_status, message, details } => gateway::Out::End { grpc_status, message, details },
                 };
                 if out.send(g).is_err() {
                     break;

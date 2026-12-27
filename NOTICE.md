@@ -15,6 +15,12 @@ product's (a product's names come from `rust/product`), a game's rules are a tra
 (`rust/lobby/src/rules.rs`), and the lobby carries the services other games ask for (messaging, two sessions at once,
 external ids, game invitations, short user ids).
 
+## Facts from other projects
+
+`contracts/nn/npln/toyohr/v1/toyohr.proto`, `rust/lobby/src/toyohr.rs` and the friend list in `rust/lobby/src/social.rs` (its flags and the
+message that ends it) are our own text and code. The field numbers, types and what the client accepts, which they describe, were published by kinnay/NPLN-Protocols, openpak/npln (AGPL-3.0) and Lumysia/nxroomserver
+(AGPL-3.0). None of their code is here.
+
 ## Third-party components
 
 The Rust crates it depends on (tokio, h2, rustls, tonic, prost, ed25519-dalek, serde and others) are under the MIT, Apache-2.0 and other licenses, each its

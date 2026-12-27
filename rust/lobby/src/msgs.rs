@@ -324,7 +324,7 @@ pub struct Member<'a> {
 ///   reply: 1 ticket, 2 config, 4 Player, 5 state (3 = matched), 6 MatchedPlayer*, 7 GameSession
 ///   MatchedPlayer: 1 Player, 2 userSession, 3 user id
 ///   GameSession: 1 name, [2 max players, 3 members: only when `size` is given], 8 Gamesync host,
-///                9 port, 10 Timestamp, 12 Member*
+///                9 port, 10 Timestamp, [4 joinable, 5 visible, 11 attributes: only when there are any], 12 Member*
 ///   Member: 1 userSession, 2 user, 4 Timestamp
 pub fn assignment(
     tenant: &str,
@@ -335,6 +335,7 @@ pub fn assignment(
     members: &[Member<'_>],
     gamesync: (&str, u16),
     size: Option<(u32, usize)>,
+    attributes: &[u8],
     now: u64,
 ) -> Vec<u8> {
     let name = format!("{tenant}/gameSessions/{lobby}");
@@ -349,7 +350,13 @@ pub fn assignment(
     if let Some((max, players)) = size {
         session = session.varint(2, max.into()).varint(3, players as u64);
     }
+    if !attributes.is_empty() {
+        session = session.varint(4, 1).varint(5, 1);
+    }
     session = session.bytes(8, gamesync.0).varint(9, gamesync.1.into()).msg(10, &wire::seconds(now + 600));
+    if !attributes.is_empty() {
+        session = session.bytes(11, attributes);
+    }
     for m in members {
         let uid = crate::users::tail(m.user);
         let user_session = format!("{name}/userSessions/{uid}");
@@ -429,6 +436,11 @@ pub fn game_session(v: &SessionView<'_>) -> Msg {
         m = m.msg(12, &Msg::new().bytes(1, format!("{name}/userSessions/{uid}")).bytes(2, mem.user).msg(4, &wire::seconds(v.now)));
     }
     m
+}
+
+/// UserSession, as `GetUserSession` and `ListUserSessions` answer it: 1 name, 2 user, 4 Timestamp.
+pub fn user_session(session: &str, user: &str, now: u64) -> Msg {
+    Msg::new().bytes(1, format!("{session}/userSessions/{}", crate::users::tail(user))).bytes(2, user).msg(4, &wire::seconds(now))
 }
 
 /// MatchedPlayer: `{1 Player, 2 userSession, 3 user id}`.
@@ -682,7 +694,7 @@ mod tests {
         let player = Msg::new().bytes(1, "tenants/current/users/current").into_bytes();
         let m = [Member { user: "tenants/t/users/a", player: &player }, Member { user: "tenants/t/users/b", player: &player }];
         let session = |size| {
-            let r = assignment("tenants/t", "L", "T", "race", &m[0], &m, ("gs", 8906), size, 100);
+            let r = assignment("tenants/t", "L", "T", "race", &m[0], &m, ("gs", 8906), size, &[], 100);
             wire::bytes_field(&r, 7).unwrap().unwrap().to_vec()
         };
         let sized = session(Some((24, 2)));
