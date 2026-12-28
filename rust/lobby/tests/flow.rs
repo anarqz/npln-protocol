@@ -2500,6 +2500,36 @@ fn the_listing_shows_a_rooms_kind_and_its_matches_by_the_games_word() {
     assert_eq!(row().kind, "room-private");
 }
 
+/// A game whose callers (`c` 1) meet only players who answer (`c` 0), never another caller.
+#[derive(Debug)]
+struct OneCaller;
+impl GameRules for OneCaller {
+    fn search_meets(&self, _mode: &str, seated: &[Fields], search: &Fields) -> bool {
+        let calls = |f: &Fields| f.get("c") == Some(&Value::Int(1));
+        !calls(search) || !seated.iter().any(calls)
+    }
+}
+
+fn search_calling(w: &World, p: &mut Player, calls: bool) {
+    let player = Msg::new().bytes(1, "tenants/current/users/current").msg(2, &Fields::new().with("c", Value::Int(calls as i64)).encode());
+    search_with(w, p, "help", &player).unwrap();
+}
+
+#[test]
+fn a_search_goes_only_where_the_game_lets_it_meet_those_seated() {
+    let w = World::with_rules(CoreConfig::default(), Policy { min_start: 2, gather_secs: 0.0, ..Policy::default() }, Arc::new(OneCaller));
+    let (mut ann, mut bea, mut cleo) = (sign_in(&w, &dev_ticket("Ann")), sign_in(&w, &dev_ticket("Bea")), sign_in(&w, &dev_ticket("Cleo")));
+    search_calling(&w, &mut ann, true);
+    search_calling(&w, &mut bea, true);
+    w.advance(1.0);
+    assert!(assignment(&mut ann).is_none() && assignment(&mut bea).is_none(), "two callers do not meet");
+    search_calling(&w, &mut cleo, false);
+    w.advance(1.0);
+    let (_, members) = assignment(&mut cleo).expect("the one who answers meets a caller");
+    assert_eq!(members.len(), 2);
+    assert!(members.contains(&ann.user) != members.contains(&bea.user), "{members:?}");
+}
+
 /// A game whose searches say whom they meet, that has rounds, and that answers the leaderboard's calls.
 #[derive(Debug)]
 struct Grouped;

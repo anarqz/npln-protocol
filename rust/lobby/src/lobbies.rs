@@ -366,6 +366,11 @@ pub fn with_config(attributes: &[u8], config: &str, alias: &str) -> Vec<u8> {
     fields.encode().into_bytes()
 }
 
+/// The attributes a serialized Player (as a search sends it) gives its player: its field 2; none when it has none.
+fn player_attributes(player: &[u8]) -> Fields {
+    crate::wire::bytes_field(player, 2).ok().flatten().and_then(|a| Fields::decode(a).ok()).unwrap_or_default()
+}
+
 impl Room {
     /// The game wrote the room's session document: whether it takes players by it now.
     pub fn set_open(&mut self, open: bool, now: f64) {
@@ -845,8 +850,7 @@ impl Matchmaker {
 
     /// What a search of `mode` by `player` (a serialized Player) looks for ([`GameRules::match_group`]).
     pub fn group_of(&self, mode: &str, player: &[u8]) -> Option<MatchGroup> {
-        let attributes = crate::wire::bytes_field(player, 2).ok().flatten().and_then(|a| crate::value::Fields::decode(a).ok());
-        self.rules.match_group(mode, &attributes.unwrap_or_default())
+        self.rules.match_group(mode, &player_attributes(player))
     }
 
     pub fn create(&mut self, user: &str, mode: &str, player: Vec<u8>, players: usize) -> TicketId {
@@ -1001,6 +1005,13 @@ impl Matchmaker {
         self.tickets.values().filter_map(|t| t.waiting).filter(|w| w.lobby == lobby && w.turn < turn).map(|w| w.players).sum()
     }
 
+    /// Whether the game lets these searches into the lobby, by the attributes of its seated searches and theirs
+    /// ([`GameRules::search_meets`]).
+    fn meets(&self, l: &Lobby, together: &[Ticket]) -> bool {
+        let seated: Vec<Fields> = l.seats.iter().filter_map(|s| self.tickets.get(&s.ticket)).map(|t| player_attributes(&t.player)).collect();
+        together.iter().all(|t| self.rules.search_meets(&t.mode, &seated, &player_attributes(&t.player)))
+    }
+
     /// A lobby for tickets that search together (the leader's first). Never one where any of them still sits.
     fn place(&mut self, together: &[Ticket], now: f64, prefer: Option<LobbyId>) -> Place {
         let ticket = &together[0];
@@ -1012,6 +1023,7 @@ impl Matchmaker {
                 && l.group == ticket.group
                 && l.players() + self.kept(l.id, turn) + players <= l.capacity
                 && together.iter().all(|t| l.seat(t.uid()).is_none() && !l.just_left(t.uid(), now))
+                && self.meets(l, together)
         };
         let takes = |l: &Lobby| l.joinable(&self.policy, players, now) && fits(l);
         let later = |l: &Lobby| l.worth_waiting(&self.policy, now) && fits(l);

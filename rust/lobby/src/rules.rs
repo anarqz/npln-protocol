@@ -141,6 +141,14 @@ pub trait GameRules: Send + Sync + 'static {
         None
     }
 
+    /// Whether a search of `mode` whose player has the attributes `search` may go into a gathering lobby whose seated
+    /// searches have `seated`, for a game whose matches need a mix its attributes say (Splatoon Raiders: a call for
+    /// help meets players who answer one, never another call). By default any search meets any.
+    fn search_meets(&self, mode: &str, seated: &[Fields], search: &Fields) -> bool {
+        let _ = (mode, seated, search);
+        true
+    }
+
     /// Whether a search of `mode` without a match ends now as timed out, for a game that goes on by itself then (asks
     /// its player, or searches for something else). By default a search lasts until its player ends it.
     fn search_over(&self, mode: &str, search: &Search) -> bool {
