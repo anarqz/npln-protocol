@@ -310,6 +310,8 @@ pub struct Lobby {
     pub late_joins: bool,
     /// One match, on its first player's console ([`GameRules::one_match`]); never a room.
     pub one_match: bool,
+    /// Goes on under another host when its host leaves ([`GameRules::room_outlives_host`]); only a room.
+    pub outlives_host: bool,
     /// Who left it, and when (kept where `one_match`).
     left: HashMap<String, f64>,
     /// Its members are numbered in it, in join order ([`GameRules::numbers_by_session`]).
@@ -444,6 +446,7 @@ impl Lobby {
             rejoin_window_secs: rules.rejoin_window_secs(mode),
             late_joins: rules.fills_lobbies(mode),
             one_match: rules.one_match(mode),
+            outlives_host: false,
             left: HashMap::new(),
             own_numbers: rules.numbers_by_session(mode),
             settings: rules.session_settings(mode),
@@ -609,11 +612,12 @@ impl Lobby {
     }
 
     /// Its original host left. A lobby that fills goes on taking players: the members choose the host among
-    /// themselves, the one who joined first of those still here. Any other stops, and so does one whose match was
-    /// played on that host.
+    /// themselves, the one who joined first of those still here. So does a room whose game hands it on
+    /// ([`GameRules::room_outlives_host`]); whether it takes players is then the new host's word (`room_open`). Any
+    /// other stops, and so does one whose match was played on that host.
     pub fn lost_host(&mut self) {
         self.host = self.seats.first().map(|s| s.uid().to_owned());
-        self.closed |= !self.fills || (self.one_match && self.state != State::Gathering);
+        self.closed |= !(self.fills || self.outlives_host) || (self.one_match && self.state != State::Gathering);
     }
 
     /// `uid` left its assigned seat.
@@ -1154,6 +1158,7 @@ impl Matchmaker {
         lobby.room = Some(room);
         lobby.fills = false;
         lobby.one_match = false;
+        lobby.outlives_host = self.rules.room_outlives_host(mode);
         let id = lobby.id;
         let ticket = self.create(user, mode, player, players);
         let t = self.tickets.get_mut(&ticket).expect("created");
@@ -1413,6 +1418,30 @@ mod tests {
         m.remove_seat(lobby, &uid(name));
         if let Some(l) = m.lobbies.get_mut(&lobby).filter(|_| host) {
             l.lost_host();
+        }
+    }
+
+    /// A game that hands a room on to a member who stays when its host leaves.
+    #[derive(Debug)]
+    struct HandsOn;
+    impl GameRules for HandsOn {
+        fn room_outlives_host(&self, _mode: &str) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_room_takes_players_after_its_host_left_only_where_the_game_hands_it_on() {
+        for (rules, open) in [(Arc::new(HandsOn) as Arc<dyn GameRules>, true), (Arc::new(NoRules) as Arc<dyn GameRules>, false)] {
+            let mut m = Matchmaker::with_rules(Policy::default(), rules);
+            let user = |name: &str| format!("tenants/t/users/{}", uid(name));
+            let (room, _) = m.create_room(&user("ana"), "crew", vec![], 1, Room::default(), 1, 0.0);
+            m.lobbies.get_mut(&room).unwrap().host = Some(uid("ana"));
+            assert!(m.join(room, &user("bia"), vec![], 1, 2, 1.0).is_some());
+            leaves(&mut m, room, "ana", 2.0);
+            let l = &m.lobbies[&room];
+            assert_eq!(l.host.as_deref(), Some(uid("bia").as_str()), "the member who stayed hosts it");
+            assert_eq!(l.accepts_join(&m.policy, 1, 3.0), open, "a newcomer, {}", if open { "taken" } else { "refused" });
         }
     }
 

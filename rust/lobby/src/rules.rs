@@ -177,6 +177,14 @@ pub trait GameRules: Send + Sync + 'static {
         false
     }
 
+    /// Whether a room of `mode` goes on when its host leaves: the game hands it to a member who stays, and that one
+    /// may take players again (Splatoon Raiders: its crew's room, which the new host opens to recruits again). By
+    /// default a room takes no more players once its host left, as a Splatoon 3 room ends with its host.
+    fn room_outlives_host(&self, mode: &str) -> bool {
+        let _ = mode;
+        false
+    }
+
     /// Whether the members of a session of `mode` are numbered 1, 2, 3... in it, in join order, for a game that makes
     /// the lowest number its host or its leader, or that takes only small numbers. By default a player has one number
     /// in every session, for as long as the server runs: it only grows, and a later member's can be the lower one.
