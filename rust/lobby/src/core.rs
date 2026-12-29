@@ -14,7 +14,7 @@ use tracing::{debug, info, warn};
 
 use crate::toyohr;
 use crate::docs::{ChangeKind, Store, Write, WriteRequest};
-use crate::lobbies::{Assignment, ListedLobby, ListedMember, Listing, Lobby, LobbyId, Matchmaker, ModeCounts, Policy, Room, State as LobbyState, StreamKey, Watcher};
+use crate::lobbies::{Assignment, ListedLobby, ListedMember, Listing, Lobby, LobbyId, Matchmaker, ModeCounts, Policy, Room, SeatRoom, State as LobbyState, StreamKey, Watcher};
 use crate::msgs::{self, Member, SessionView, OP_CURRENT, OP_SUCCEEDED};
 use crate::social::{self, KeepAlive, Social};
 use crate::rules::{GameRules, GroupWrite, NoRules};
@@ -670,6 +670,13 @@ impl Core {
     /// member's ussid ascending). The seat server hands it to that seat's own launcher, so the
     /// game's crash records can name their room.
     pub fn rooms(&self) -> HashMap<String, (String, u32, Vec<u32>)> {
+        self.seat_rooms().into_iter().map(|(sid, r)| (sid, (r.lobby, r.ussid, r.ussids))).collect()
+    }
+
+    /// For the roster call: each live seat session in a lobby -> that lobby as its member sees it. The seat server
+    /// hands it to that seat's own launcher, for its crash records, and to its mod, which tells friends what the player
+    /// does from it.
+    pub fn seat_rooms(&self) -> HashMap<String, SeatRoom> {
         self.run(|s, _| {
             let online = s.online();
             let mut out = HashMap::new();
@@ -678,7 +685,19 @@ impl Core {
                 let Some(me) = lobby.seat(uid) else { continue };
                 let mut ussids: Vec<u32> = lobby.seats.iter().map(|x| x.ussid).collect();
                 ussids.sort_unstable();
-                out.insert(sid.clone(), (lobby.id.to_string(), me.ussid, ussids));
+                let player = s.mm.tickets.get(&me.ticket).and_then(|t| msgs::player_attributes(&t.player)).unwrap_or_default();
+                out.insert(
+                    sid.clone(),
+                    SeatRoom {
+                        lobby: lobby.id.to_string(),
+                        ussid: me.ussid,
+                        ussids,
+                        kind: listed_kind(s.rules.as_ref(), lobby),
+                        state: listed_state(lobby),
+                        capacity: lobby.capacity,
+                        role: s.rules.member_role(&lobby.mode, &player),
+                    },
+                );
             }
             out
         })
@@ -769,16 +788,8 @@ impl Core {
             let lobbies = live
                 .iter()
                 .map(|l| ListedLobby {
-                    kind: match &l.room {
-                        Some(room) => s.rules.room_kind(&l.mode, &Fields::decode(&room.attributes).unwrap_or_default()),
-                        None => s.rules.lobby_kind(&l.mode),
-                    },
-                    // A room whose matches only its game's word tells of ([`Room::shut_since`]) is open to the server.
-                    state: match &l.room {
-                        Some(room) if l.state == LobbyState::Open && room.shut_since.is_some() => LobbyState::InEvent,
-                        Some(room) if l.state == LobbyState::Open && room.reopened_at.is_some() => LobbyState::Intermission,
-                        _ => l.state,
-                    },
+                    kind: listed_kind(s.rules.as_ref(), l),
+                    state: listed_state(l),
                     capacity: l.capacity,
                     members: l
                         .seats
@@ -3217,6 +3228,25 @@ impl State {
 }
 
 // ---- lobby-level helpers (no access to other lobbies) ----------------------------------------
+
+/// What a lobby is called in the list of live lobbies and in its members' rooms: [`GameRules::room_kind`] for a room,
+/// else [`GameRules::lobby_kind`].
+fn listed_kind(rules: &dyn GameRules, l: &Lobby) -> &'static str {
+    match &l.room {
+        Some(room) => rules.room_kind(&l.mode, &Fields::decode(&room.attributes).unwrap_or_default()),
+        None => rules.lobby_kind(&l.mode),
+    }
+}
+
+/// Its state there. A room whose matches only its game's word tells of ([`Room::shut_since`]) is open to the server:
+/// in a match while the game has it shut, between matches once it opened it again.
+fn listed_state(l: &Lobby) -> LobbyState {
+    match &l.room {
+        Some(room) if l.state == LobbyState::Open && room.shut_since.is_some() => LobbyState::InEvent,
+        Some(room) if l.state == LobbyState::Open && room.reopened_at.is_some() => LobbyState::Intermission,
+        _ => l.state,
+    }
+}
 
 /// One line per membership change: who is in the lobby by ussid (the game's mesh host, the earliest
 /// join still here = the lowest `upcsid`, marked `*`) and the join order. A game crash record (UTC

@@ -1316,6 +1316,23 @@ pub struct ListedLobby {
     pub map: Option<u32>,
 }
 
+/// The lobby a seat session is in, for the seat server to hand that seat's own launcher and mod
+/// ([`crate::Core::seat_rooms`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeatRoom {
+    pub lobby: String,
+    /// This member's ussid.
+    pub ussid: u32,
+    /// Every member's ussid, ascending: the first is the game's mesh host.
+    pub ussids: Vec<u32>,
+    /// As in the list of live lobbies ([`ListedLobby::kind`], [`ListedLobby::state`]).
+    pub kind: &'static str,
+    pub state: State,
+    pub capacity: usize,
+    /// What this member is in it by the game's rules ([`GameRules::member_role`]).
+    pub role: Option<&'static str>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ModeCounts {
     pub lobbies: usize,

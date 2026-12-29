@@ -121,6 +121,14 @@ pub trait GameRules: Send + Sync + 'static {
         mode.to_string()
     }
 
+    /// What a member of a lobby of `mode` is in it, by the attributes its search or join sent (`player`): one
+    /// lower-case word for its own mod (Splatoon Raiders: `caller`, who called for help). The seat server hands it only
+    /// to that member ([`crate::Core::seat_rooms`]). By default none.
+    fn member_role(&self, mode: &str, player: &Fields) -> Option<&'static str> {
+        let _ = (mode, player);
+        None
+    }
+
     /// Whether a player of `mode` holds two sessions at once: a main one and a side one ([`Self::side_session`]).
     /// Then a new session replaces only the player's session of its own kind; otherwise it replaces whatever the
     /// player was in.
