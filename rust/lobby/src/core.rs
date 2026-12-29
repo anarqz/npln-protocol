@@ -740,6 +740,20 @@ impl Core {
         self.run(|s, _| s.mm.counts())
     }
 
+    /// Live lobbies per the word the game counts them under ([`crate::GameRules::counted_as`]), for the seat server's
+    /// public status. A room is open while the game has not shut it ([`Room::shut_since`]).
+    pub fn counted(&self) -> BTreeMap<String, usize> {
+        self.run(|s, _| {
+            let mut out: BTreeMap<String, usize> = BTreeMap::new();
+            for l in s.mm.lobbies.values() {
+                let attributes = l.room.as_ref().map(|r| Fields::decode(&r.attributes).unwrap_or_default());
+                let room = l.room.as_ref().zip(attributes.as_ref()).map(|(r, a)| (a, r.shut_since.is_none()));
+                *out.entry(s.rules.counted_as(&l.mode, room)).or_default() += 1;
+            }
+            out
+        })
+    }
+
     /// Every live lobby, and how many search outside them, for the seat server's list. Members without a seat session
     /// or a name (a development sign-in) are left out.
     pub fn listing(&self) -> Listing {

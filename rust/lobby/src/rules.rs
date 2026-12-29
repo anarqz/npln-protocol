@@ -112,6 +112,15 @@ pub trait GameRules: Send + Sync + 'static {
         "friend"
     }
 
+    /// The word a live lobby of `mode` is counted under on the seat server's public status (`GET /seat/v1/status`
+    /// "lobbies", [`crate::Core::counted`]), which a site reads to tell players a lobby they can join has opened:
+    /// letters, digits, `-` and `_` only, or the seat server leaves it out. `room`: a room's attributes, and whether the
+    /// game has it open to players now ([`Self::room_open`]); `None` for a matchmade lobby. By default the mode itself.
+    fn counted_as(&self, mode: &str, room: Option<(&Fields, bool)>) -> String {
+        let _ = room;
+        mode.to_string()
+    }
+
     /// Whether a player of `mode` holds two sessions at once: a main one and a side one ([`Self::side_session`]).
     /// Then a new session replaces only the player's session of its own kind; otherwise it replaces whatever the
     /// player was in.

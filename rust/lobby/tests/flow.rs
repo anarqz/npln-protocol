@@ -244,6 +244,7 @@ fn two_players_match_play_and_leave() {
     assert_eq!(session_a, session_b);
     assert_eq!(members, vec![a.user.clone(), b.user.clone()]);
     assert_eq!(w.core.counts()["versus"].players, 2);
+    assert_eq!(w.core.counted().into_iter().collect::<Vec<_>>(), [("versus".to_string(), 1)], "counted by its mode, by default");
 
     // Voice: none in a matchmade lobby, only in rooms.
     assert!(w.core.voice_room(&a.uid).is_none(), "no voice in matchmaking");
