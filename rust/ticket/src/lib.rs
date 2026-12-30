@@ -37,6 +37,16 @@ pub struct Claims {
     pub exp: u64,
 }
 
+/// What a ticket says: its [`Claims`], and the player's content when it has any ([`Issuer::sign_content`]). Without
+/// content a ticket is the same as one of [`Claims`] alone, so a lobby that only knows those takes both.
+#[derive(Serialize, Deserialize)]
+struct Signed {
+    #[serde(flatten)]
+    claims: Claims,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    content: String,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum TicketError {
     TooLong,
@@ -93,9 +103,17 @@ impl Issuer {
     }
 
     /// Sign `claims`; its `kid` is overwritten with this issuer's.
-    pub fn sign(&self, mut claims: Claims) -> String {
+    pub fn sign(&self, claims: Claims) -> String {
+        self.sign_content(claims, "")
+    }
+
+    /// [`Issuer::sign`], and the ticket also says the player's `content`: what its game plays with that players must
+    /// share to meet (a pack of tracks, say), as the seat server took it ([`TicketVerifier::verify_content`]). Empty:
+    /// none, and the ticket is the one [`Issuer::sign`] gives.
+    pub fn sign_content(&self, mut claims: Claims, content: &str) -> String {
         claims.kid = self.kid.clone();
-        let payload = B64.encode(serde_json::to_vec(&claims).expect("claims serialize"));
+        let signed = Signed { claims, content: content.to_owned() };
+        let payload = B64.encode(serde_json::to_vec(&signed).expect("claims serialize"));
         let input = format!("{}.{payload}", prefix());
         let sig = self.key.sign(input.as_bytes());
         format!("{input}.{}", B64.encode(sig.to_bytes()))
@@ -134,6 +152,11 @@ impl TicketVerifier {
 
     /// Verify signature, version and expiry at `now` (unix seconds).
     pub fn verify(&self, ticket: &str, now: u64) -> Result<Claims, TicketError> {
+        self.verify_content(ticket, now).map(|(claims, _)| claims)
+    }
+
+    /// [`TicketVerifier::verify`], with the player's content ([`Issuer::sign_content`]): empty when it says none.
+    pub fn verify_content(&self, ticket: &str, now: u64) -> Result<(Claims, String), TicketError> {
         if ticket.len() > MAX_LEN {
             return Err(TicketError::TooLong);
         }
@@ -143,7 +166,7 @@ impl TicketVerifier {
             return Err(TicketError::WrongVersion);
         }
         let payload = B64.decode(payload_b64).map_err(|_| TicketError::Malformed)?;
-        let claims: Claims = serde_json::from_slice(&payload).map_err(|_| TicketError::Malformed)?;
+        let Signed { claims, content } = serde_json::from_slice(&payload).map_err(|_| TicketError::Malformed)?;
         let key = self
             .keys
             .iter()
@@ -159,7 +182,7 @@ impl TicketVerifier {
         if claims.exp <= now {
             return Err(TicketError::Expired);
         }
-        Ok(claims)
+        Ok((claims, content))
     }
 }
 
@@ -200,6 +223,42 @@ mod tests {
         let c = verifier(&i).verify(&t, 1_700_000_001).unwrap();
         assert_eq!(c.kid, "test1");
         assert_eq!(c.name, "Player_One-16chr");
+    }
+
+    #[test]
+    fn content_is_signed_in_and_a_ticket_without_is_as_before() {
+        let i = issuer();
+        let v = verifier(&i);
+        // No content: byte for byte the ticket of the claims alone.
+        let mut c = claims();
+        c.kid = "test1".into();
+        let alone = format!("npln1.{}", B64.encode(serde_json::to_vec(&c).unwrap()));
+        let plain = i.sign(claims());
+        assert!(plain.starts_with(&format!("{alone}.")), "{plain}");
+        assert_eq!(i.sign_content(claims(), ""), plain);
+        assert_eq!(v.verify_content(&plain, 1_700_000_001).unwrap().1, "");
+
+        // With content, as long as it gets, from the longest name a server gives itself: still within MAX_LEN.
+        let pack = "0123456789abcdef".repeat(4);
+        let mut c = claims();
+        c.iss = "x".repeat(32);
+        let t = i.sign_content(c, &pack);
+        assert!(t.len() <= MAX_LEN, "len {}", t.len());
+        let (got, content) = v.verify_content(&t, 1_700_000_001).unwrap();
+        assert_eq!((got.name.as_str(), content.as_str()), ("Player_One-16chr", pack.as_str()));
+        assert_eq!(v.verify(&t, 1_700_000_001).unwrap(), got);
+        // A lobby that knows only the claims reads them as ever.
+        let payload = B64.decode(t.split('.').nth(1).unwrap()).unwrap();
+        assert_eq!(serde_json::from_slice::<Claims>(&payload).unwrap(), got);
+
+        // It cannot be changed or added afterwards.
+        let forge = |content: &str| {
+            let mut c = claims();
+            c.kid = "test1".into();
+            let payload = B64.encode(serde_json::to_vec(&Signed { claims: c, content: content.into() }).unwrap());
+            format!("npln1.{payload}.{}", plain.rsplit('.').next().unwrap())
+        };
+        assert_eq!(v.verify_content(&forge("ab"), 1_700_000_001), Err(TicketError::BadSignature));
     }
 
     #[test]
