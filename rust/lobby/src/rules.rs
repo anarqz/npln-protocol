@@ -193,6 +193,16 @@ pub trait GameRules: Send + Sync + 'static {
         None
     }
 
+    /// Whether a match of a lobby of `mode` that fills ([`Self::fills_lobbies`]) takes newcomers while it is played,
+    /// for as long as the server's `join_at_start_secs` says (a room by its id too). By default it does. False, for a
+    /// game whose members' games cannot take one mid-match: nobody comes in once a match started, and no search waits
+    /// for a lobby whose next opening never comes (its match's end, where nobody comes in between events either), so it
+    /// goes to another lobby or opens one.
+    fn joins_in_match(&self, mode: &str) -> bool {
+        let _ = mode;
+        true
+    }
+
     /// Whether a matchmade lobby of `mode` is one match, played on the console of its first player: it takes no more
     /// players once that one left, and a search never goes back to a lobby its player has just left (everyone leaves
     /// when the match ends, not all at the same moment). By default a lobby goes on to the next match, and who hosts
