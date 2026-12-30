@@ -6,7 +6,7 @@
 //! Backend behaviour by path:
 //! - `/echo/Unary`: replies with the concatenated messages at half-close.
 //! - `/sub/Stream`: never ends by itself; echoes each message right away.
-//! - `/files/<name>`: keeps what is sent and gives it back; there is none called `gone`.
+//! - `/files/<name>`: keeps up to 200 kB that is sent and gives it back; there is none called `gone`.
 //! - `/big/Push`: on open, pushes one 200 KiB message (past the client window).
 
 use std::collections::HashMap;
@@ -68,6 +68,9 @@ impl Backend for Fake {
     fn reset(&self, conn: ConnId, stream: StreamId) {
         self.ev("reset".into());
         self.calls.lock().unwrap().remove(&(conn, stream));
+    }
+    fn file_limit(&self, name: &str) -> Option<usize> {
+        (name != "gone").then_some(200_000)
     }
     fn file(&self, name: &str, sent: Option<&[u8]>) -> Result<Vec<u8>, u16> {
         let mut files = self.files.lock().unwrap();
@@ -269,12 +272,14 @@ async fn files_over_http1_on_the_same_port() {
     let (fake, addr) = start(None).await;
     http1(TcpStream::connect(addr).await.unwrap()).await;
     assert!(fake.events().iter().all(|e| !e.starts_with("open")), "no call: {:?}", fake.events());
-    // Too large to be taken.
-    let mut io = TcpStream::connect(addr).await.unwrap();
-    io.write_all(b"PUT /files/up/2 HTTP/1.1\r\nHost: x\r\nContent-Length: 5000000\r\n\r\n").await.unwrap();
-    let mut got = [0; 12];
-    io.read_exact(&mut got).await.unwrap();
-    assert_eq!(&got, b"HTTP/1.1 413");
+    // Too large to be taken, or nowhere: answered before any of it is sent.
+    for (name, length, status) in [("up/2", 200_001, b"HTTP/1.1 413"), ("gone", 5, b"HTTP/1.1 404")] {
+        let mut io = TcpStream::connect(addr).await.unwrap();
+        io.write_all(format!("PUT /files/{name} HTTP/1.1\r\nHost: x\r\nContent-Length: {length}\r\n\r\n").as_bytes()).await.unwrap();
+        let mut got = [0; 12];
+        io.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, status);
+    }
 }
 
 #[tokio::test]
@@ -287,6 +292,12 @@ async fn files_over_http2_beside_the_calls() {
     assert_eq!(resp.await.unwrap().status(), 200);
     let (resp, _) = h2.send_request(file("GET", "a"), true).unwrap();
     assert_eq!(read_all(&mut resp.await.unwrap().into_body()).await, b"drawing");
+    let (resp, mut send) = h2.send_request(file("PUT", "b"), false).unwrap();
+    send.reserve_capacity(1);
+    let _ = send.send_data(Bytes::from(vec![0; 200_001]), true);
+    assert_eq!(resp.await.unwrap().status(), 413);
+    let (resp, _) = h2.send_request(file("PUT", "gone"), false).unwrap();
+    assert_eq!(resp.await.unwrap().status(), 404);
     let (resp, _) = h2.send_request(file("GET", "gone"), true).unwrap();
     assert_eq!(resp.await.unwrap().status(), 404);
     let (resp, mut send) = h2.send_request(req("/echo/Unary"), false).unwrap();

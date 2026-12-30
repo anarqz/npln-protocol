@@ -366,6 +366,13 @@ pub trait GameRules: Send + Sync + 'static {
         self.call(asked.path, asked.user, asked.name, asked.body, now).map(|a| a.map(|m| vec![m]))
     }
 
+    /// How large a file may be that is sent to `name` ([`Self::file`]), in bytes. `None`: no file is awaited there, and
+    /// nothing of it is read.
+    fn file_limit(&self, name: &str, now: f64) -> Option<usize> {
+        let _ = (name, now);
+        None
+    }
+
     /// A file a game sends (`sent`) or fetches over HTTP, at an address these rules gave out: `name` is what follows
     /// `/files/` in it (the `gateway` crate's `files`). Nothing else is known of who asks, so a name is one nobody can
     /// guess. `Err`: an HTTP status. Not under the lobby's lock: it may read a disk.

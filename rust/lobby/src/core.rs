@@ -635,6 +635,12 @@ impl Core {
         })
     }
 
+    /// How large a file sent to `name` may be ([`GameRules::file_limit`]).
+    pub fn file_limit(&self, name: &str) -> Option<usize> {
+        let (rules, now) = self.run(|s, now| (s.rules.clone(), now));
+        rules.file_limit(name, now)
+    }
+
     /// A file over HTTP, for the game's rules ([`GameRules::file`]).
     pub fn file(&self, name: &str, sent: Option<&[u8]>) -> Result<Vec<u8>, u16> {
         let (rules, now) = self.run(|s, now| (s.rules.clone(), now));

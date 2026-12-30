@@ -56,6 +56,9 @@ impl gateway::Backend for Adapter {
     fn rtt(&self, conn: u64, rtt: Duration) {
         self.0.rtt(conn, rtt)
     }
+    fn file_limit(&self, name: &str) -> Option<usize> {
+        self.0.file_limit(name)
+    }
     fn file(&self, name: &str, sent: Option<&[u8]>) -> Result<Vec<u8>, u16> {
         self.0.file(name, sent)
     }

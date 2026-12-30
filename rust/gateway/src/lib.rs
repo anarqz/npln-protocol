@@ -73,6 +73,12 @@ pub trait Backend: Send + Sync + 'static {
     fn rtt(&self, conn: ConnId, rtt: std::time::Duration) {
         let _ = (conn, rtt);
     }
+    /// How large a file may be that is sent to `name`, in bytes. `None`: it takes none, and nothing of it is read. This
+    /// one must not block.
+    fn file_limit(&self, name: &str) -> Option<usize> {
+        let _ = name;
+        None
+    }
     /// A file a game sends (`sent`) or fetches, by its name: what follows [`files::FILES`] in the address the backend
     /// gave the game. The name is all that is known of who asks. `Err`: an HTTP status. This one may block.
     fn file(&self, name: &str, sent: Option<&[u8]>) -> Result<Vec<u8>, u16> {

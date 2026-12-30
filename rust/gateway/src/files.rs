@@ -7,8 +7,9 @@
 //! HTTP client (libcurl) sends a `PUT` or a `GET` there. A server gives out addresses under [`FILES`], at a host its
 //! certificate covers: the game then reaches them as it reaches the lobby, and no other port has to be open.
 //!
-//! HTTP/1.1, and HTTP/2 for a client that speaks it. A file is small: it is held whole, and refused above
-//! [`MAX_FILE`].
+//! HTTP/1.1, and HTTP/2 for a client that speaks it. A file is small: it is held whole. Whoever sends one has not said who
+//! they are, so nothing of it is read before the backend knows its address and says how large it may be
+//! ([`Backend::file_limit`]).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,7 +17,7 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 use h2::server::SendResponse;
 use h2::RecvStream;
-use http::header::{HeaderValue, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};
+use http::header::{HeaderValue, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
@@ -28,10 +29,21 @@ use crate::{limits, Backend, ConnId};
 
 /// Where the files are: `/files/<name>`. No gRPC path begins like this.
 pub const FILES: &str = "/files/";
-/// The largest file taken.
+/// The largest file taken, whatever the backend says.
 pub const MAX_FILE: usize = 4 << 20;
 /// The longest a request's head, and then its body, may take.
 const SLOW: Duration = Duration::from_secs(30);
+
+/// How much of a request's body to read, or its refusal: `announced` is how long the body says it is, at least.
+fn room<B: Backend>(backend: &B, method: &Method, path: &str, announced: u64) -> Result<usize, StatusCode> {
+    let name = path.strip_prefix(FILES).ok_or(StatusCode::NOT_FOUND)?;
+    let limit = match *method {
+        Method::PUT | Method::POST => backend.file_limit(name).ok_or(StatusCode::NOT_FOUND)?.min(MAX_FILE),
+        Method::GET | Method::HEAD => 0,
+        _ => return Err(StatusCode::METHOD_NOT_ALLOWED),
+    };
+    if announced > limit as u64 { Err(StatusCode::PAYLOAD_TOO_LARGE) } else { Ok(limit) }
+}
 
 /// The backend's answer, off the network's threads: it may read a disk.
 async fn answer<B: Backend>(backend: Arc<B>, method: Method, path: &str, body: Bytes) -> Response<Bytes> {
@@ -62,6 +74,7 @@ fn reply(status: StatusCode, body: Bytes, head_only: bool) -> Response<Bytes> {
     let h = r.headers_mut();
     h.insert(CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
     h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     h.insert(CONTENT_LENGTH, HeaderValue::from(length));
     r
 }
@@ -69,13 +82,11 @@ fn reply(status: StatusCode, body: Bytes, head_only: bool) -> Response<Bytes> {
 async fn http1_request<B: Backend>(req: Request<Incoming>, backend: Arc<B>) -> Response<Bytes> {
     let (head, body) = req.into_parts();
     // Before the body is asked for (`Expect: 100-continue`).
-    if !head.uri.path().starts_with(FILES) {
-        return reply(StatusCode::NOT_FOUND, Bytes::new(), false);
-    }
-    if hyper::body::Body::size_hint(&body).lower() > MAX_FILE as u64 {
-        return reply(StatusCode::PAYLOAD_TOO_LARGE, Bytes::new(), false);
-    }
-    match tokio::time::timeout(SLOW, Limited::new(body, MAX_FILE).collect()).await {
+    let limit = match room(&*backend, &head.method, head.uri.path(), hyper::body::Body::size_hint(&body).lower()) {
+        Ok(limit) => limit,
+        Err(status) => return reply(status, Bytes::new(), false),
+    };
+    match tokio::time::timeout(SLOW, Limited::new(body, limit).collect()).await {
         Ok(Ok(body)) => answer(backend, head.method, head.uri.path(), body.to_bytes()).await,
         Ok(Err(_)) => reply(StatusCode::PAYLOAD_TOO_LARGE, Bytes::new(), false),
         Err(_) => reply(StatusCode::REQUEST_TIMEOUT, Bytes::new(), false),
@@ -106,12 +117,17 @@ where
 /// A request for a file on an HTTP/2 connection, beside the calls.
 pub(crate) async fn http2_request<B: Backend>(req: Request<RecvStream>, mut respond: SendResponse<Bytes>, backend: Arc<B>) {
     let (head, mut body) = req.into_parts();
+    let limit = room(&*backend, &head.method, head.uri.path(), 0);
     let collected = tokio::time::timeout(SLOW, async {
+        let limit = match limit {
+            Ok(limit) => limit,
+            Err(status) => return Some(Err(status)),
+        };
         let mut all = BytesMut::new();
         while let Some(chunk) = body.data().await {
             let chunk = chunk.ok()?;
             let _ = body.flow_control().release_capacity(chunk.len());
-            if all.len() + chunk.len() > MAX_FILE {
+            if all.len() + chunk.len() > limit {
                 return Some(Err(StatusCode::PAYLOAD_TOO_LARGE));
             }
             all.extend_from_slice(&chunk);
