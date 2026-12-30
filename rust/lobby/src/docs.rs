@@ -162,6 +162,11 @@ impl Store {
         }
     }
 
+    /// The names of all its documents, in order.
+    pub fn names(&self) -> impl Iterator<Item = &str> + '_ {
+        self.docs.keys().map(String::as_str)
+    }
+
     /// Ids (last path component) of the documents directly in `collection`.
     pub fn ids_in(&self, collection: &str) -> Vec<&str> {
         self.matching(collection).into_iter().map(|d| crate::users::tail(&d.name)).collect()

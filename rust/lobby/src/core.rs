@@ -14,7 +14,7 @@ use tracing::{debug, info, warn};
 
 use crate::toyohr;
 use crate::docs::{ChangeKind, Store, Write, WriteRequest};
-use crate::lobbies::{Assignment, ListedLobby, ListedMember, Listing, Lobby, LobbyId, Matchmaker, ModeCounts, Policy, Room, SeatRoom, State as LobbyState, StreamKey, Watcher};
+use crate::lobbies::{is_pus_document, Assignment, LateTrace, ListedLobby, ListedMember, Listing, Lobby, LobbyId, Matchmaker, ModeCounts, Policy, Room, SeatRoom, State as LobbyState, StreamKey, Watcher};
 use crate::msgs::{self, Member, SessionView, OP_CURRENT, OP_SUCCEEDED};
 use crate::social::{self, KeepAlive, Social};
 use crate::rules::{GameRules, GroupWrite, NoRules};
@@ -107,6 +107,8 @@ const SOCIAL_REFRESH_SECS: f64 = 20.0;
 const SEARCH_REFRESH_SECS: f64 = 45.0;
 /// Longest a first SubscribeFriendUsers answer waits for the caller's seat-roster entry.
 const FRIEND_WAIT_SECS: f64 = 20.0;
+/// Longest a seat given during a match is followed before its "late join timing" line is written.
+const LATE_TRACE_SECS: f64 = 90.0;
 
 const GS_PREFIX: &str = "docs/__gs/";
 const GS_FIXED: &str = "docs/__gs/f";
@@ -757,6 +759,14 @@ impl Core {
     /// Lobby counts per matchmaking config (for the seat roster and status).
     pub fn counts(&self) -> BTreeMap<String, ModeCounts> {
         self.run(|s, _| s.mm.counts())
+    }
+
+    /// The members still followed for their "late join timing" line, by user id (tests, feature `testkit`).
+    #[cfg(feature = "testkit")]
+    pub fn late_traced(&self) -> Vec<String> {
+        self.run(|s, _| {
+            s.mm.lobbies.values().flat_map(|l| &l.seats).filter(|seat| seat.late_trace.is_some()).map(|seat| seat.uid().to_owned()).collect()
+        })
     }
 
     /// Live lobbies per the word the game counts them under ([`crate::GameRules::counted_as`]), for the seat server's
@@ -1907,6 +1917,9 @@ impl State {
             }
             match write {
                 Write::Update { name, fields, mask, exists } => {
+                    if let Some(trace) = lobby.seat_mut(&writer).and_then(|s| s.late_trace.as_mut()) {
+                        trace.wrote(name, now);
+                    }
                     let mut fields = fields.clone();
                     show_registered_name(&*rules, name, &mut fields, &writer, writer_number, writer_name.as_deref());
                     rewrite_fields(&*rules, &lobby.mode, name, &mut fields, &writer, writer_number);
@@ -2003,7 +2016,12 @@ impl State {
             }
         }
         lobby.refresh_state(now);
-        release_pending(lobby, sends);
+        release_pending(lobby, now, sends);
+        if lobby.seat(&writer).and_then(|s| s.late_trace.as_ref()).is_some_and(|t| t.complete()) {
+            if let Some(trace) = lobby.seat_mut(&writer).and_then(|s| s.late_trace.take()) {
+                late_join_timing(lobby, &writer, &trace, "first writes", now);
+            }
+        }
         debug!(lobby = %lobby.id, writes = req.writes.len(), stored = lobby.docs.len(), "WriteDocuments");
         Ok(response)
     }
@@ -2068,6 +2086,9 @@ impl State {
             let w = Watcher { stream: key, session: frame.session.clone(), target_id: l.target_id, target: l.target.clone() };
             if l.target.ends_with("/__pus/") && !earlier_members_present(lobby, &uid, &l.target) {
                 debug!(lobby = %lobby.id, target = %l.target, "__pus listen deferred until earlier members joined");
+                if let Some(trace) = lobby.seat_mut(&uid).and_then(|s| s.late_trace.as_mut()) {
+                    trace.pus_deferred_at.get_or_insert(now);
+                }
                 lobby.pending.push(w);
                 continue;
             }
@@ -2333,6 +2354,15 @@ impl State {
         self.log_host_quality(a.lobby, if a.late { "late join" } else { "assignment" }, now);
         if a.late {
             let lobby = self.mm.lobbies.get_mut(&a.lobby).expect("exists");
+            if lobby.state == LobbyState::InEvent {
+                // Seated while a match runs: what it finds here now, and how fast it comes up ("late join timing").
+                for seat in lobby.seats.iter_mut().filter(|s| a.recipients.contains(&s.ticket)) {
+                    seat.late_trace = Some(LateTrace::new(now));
+                }
+                for seat in lobby.seats.iter().filter(|s| a.recipients.contains(&s.ticket)) {
+                    late_join_docs(lobby, seat, now);
+                }
+            }
             for tid in &a.recipients {
                 if let Some(seat) = lobby.seats.iter().find(|s| s.ticket == *tid) {
                     let doc = member_document(&*self.rules, &lobby.mode, seat, &lobby.id.to_string(), now as u64);
@@ -2929,6 +2959,9 @@ impl State {
         lobby.pending.retain(|w| !streams.contains(&w.stream));
         let was_host = lobby.host.as_deref() == Some(uid);
         let lobby_mode = lobby.mode.clone();
+        if let Some(trace) = lobby.seat_mut(uid).and_then(|s| s.late_trace.take()) {
+            late_join_timing(lobby, uid, &trace, &format!("seat left ({reason})"), now);
+        }
         self.mm.remove_seat(lobby_id, uid);
         info!(lobby = %lobby_id, mode = %lobby_mode, user = %uid, reason, join_seq, how, streamless_secs = %streamless, mesh_host,
               state = state.as_str(), since_verdict = %since_verdict, since_event_start = %since_event_start, "seat left");
@@ -2944,7 +2977,7 @@ impl State {
             }
             lobby.refresh_state(now);
             publish_count(lobby, now, sends);
-            release_pending(lobby, sends);
+            release_pending(lobby, now, sends);
         }
     }
 
@@ -3173,6 +3206,17 @@ impl State {
             let made = lobby.rules.tick(now);
             publish_made(lobby, made, now, &mut sends);
             lobby.refresh_state(now);
+            let traced: Vec<String> = lobby
+                .seats
+                .iter()
+                .filter(|s| s.late_trace.as_ref().is_some_and(|t| now - t.seated_at >= LATE_TRACE_SECS))
+                .map(|s| s.uid().to_owned())
+                .collect();
+            for uid in traced {
+                if let Some(trace) = lobby.seat_mut(&uid).and_then(|s| s.late_trace.take()) {
+                    late_join_timing(lobby, &uid, &trace, "90 s passed", now);
+                }
+            }
             for seat in &lobby.seats {
                 let streamless = seat.streamless_since.is_some_and(|t| now - t >= policy.leave_grace_secs);
                 let never = seat.connected_at.is_none() && seat.assigned_at.is_some_and(|t| now - t >= policy.connect_timeout_secs);
@@ -3256,6 +3300,36 @@ fn room_order(lobby: &Lobby, after: &str) {
     info!(lobby = %lobby.id, mode = %lobby.mode, after, seats = lobby.seats.len(), players = lobby.players(), by_ussid = %by_ussid, join_order = %join_order, "room order");
 }
 
+/// What a newcomer seated during a match finds in the lobby, by root collection, to line up with the game's own
+/// reports of the join. Member documents are made from the seats, not stored: `us` is the members.
+fn late_join_docs(lobby: &Lobby, seat: &crate::lobbies::Seat, now: f64) {
+    let count = |collection: &str| lobby.docs.matching(collection).len();
+    let pus = lobby.docs.names().filter(|n| is_pus_document(n)).count();
+    let referee_request = lobby.docs.names().filter(|n| n.starts_with("docs/@@RefereeRequest")).count();
+    let (_, since_event_start) = lobby.event_timing(now);
+    info!(lobby = %lobby.id, user = %seat.uid().chars().take(8).collect::<String>(), join_seq = seat.join_seq,
+          since_event_start = %since_event_start, player_static = count("docs/PlayerStatic/"), dpis = count("docs/DPIS/"),
+          companion = count("docs/Companion/"), keep_alive = count("docs/@@KeepAlive/"), us = lobby.seats.len(), pus,
+          referee_request, total = lobby.docs.len(), "late join docs");
+}
+
+/// How fast a newcomer seated during a match came up, once: when both its first writes were seen, when it leaves, or
+/// [`LATE_TRACE_SECS`] after it was seated. Times are seconds since it was seated, "-" for what never came.
+fn late_join_timing(lobby: &Lobby, uid: &str, trace: &LateTrace, reason: &str, now: f64) {
+    let Some(seat) = lobby.seat(uid) else { return };
+    let since = |t: Option<f64>| t.map_or_else(|| "-".to_owned(), |t| format!("{:.1}", t - trace.seated_at));
+    let pus_deferred_secs = match (trace.pus_deferred_at, trace.pus_released_at) {
+        (Some(deferred), Some(released)) => format!("{:.1}", released - deferred),
+        _ => "-".to_owned(),
+    };
+    let (_, since_event_start) = lobby.event_timing(now);
+    info!(lobby = %lobby.id, user = %uid.chars().take(8).collect::<String>(), join_seq = seat.join_seq, reason,
+          pus_deferred = trace.pus_deferred_at.is_some(), pus_deferred_secs = %pus_deferred_secs,
+          first_playerstatic_secs = %since(trace.first_playerstatic_at), first_pus_secs = %since(trace.first_pus_at),
+          first_stream_secs = %since(seat.connected_at), state = lobby.state.as_str(), since_event_start = %since_event_start,
+          "late join timing");
+}
+
 /// Queue a change to every listener of `lobby` whose target covers the document.
 fn publish(lobby: &Lobby, doc: &Document, kind: ChangeKind, sends: &mut Sends) {
     for w in lobby.watchers.iter().filter(|w| crate::docs::covers(&w.target, &doc.name)) {
@@ -3306,7 +3380,7 @@ fn earlier_members_present(lobby: &Lobby, uid: &str, collection: &str) -> bool {
     lobby.seats.iter().filter(|s| s.join_seq < me.join_seq).all(|s| have.contains(&s.uid()))
 }
 
-fn release_pending(lobby: &mut Lobby, sends: &mut Sends) {
+fn release_pending(lobby: &mut Lobby, now: f64, sends: &mut Sends) {
     let pending = std::mem::take(&mut lobby.pending);
     let mut still = Vec::new();
     for w in pending {
@@ -3319,6 +3393,9 @@ fn release_pending(lobby: &mut Lobby, sends: &mut Sends) {
             Some(uid) if !earlier_members_present(lobby, &uid, &w.target) => still.push(w),
             Some(_) | None => {
                 debug!(lobby = %lobby.id, target = %w.target, "deferred __pus listen released");
+                if let Some(trace) = lobby.seats.iter_mut().find(|s| s.streams.contains(&w.stream)).and_then(|s| s.late_trace.as_mut()) {
+                    trace.pus_released_at.get_or_insert(now);
+                }
                 let target = w.target.clone();
                 lobby.watchers.push(w.clone());
                 for doc in lobby.docs.matching(&target) {

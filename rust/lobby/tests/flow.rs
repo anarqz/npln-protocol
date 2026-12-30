@@ -2236,6 +2236,29 @@ fn a_search_past_the_window_is_seated_when_the_next_match_starts() {
     assert_eq!((n.lobbies, n.players, n.in_event), (1, 4, 1));
 }
 
+/// A newcomer seated while a match runs is followed for its "late join timing" log line until both its first writes
+/// came; the members of the first assignment are not.
+#[test]
+fn a_newcomer_seated_during_a_match_is_followed_until_its_first_writes() {
+    let w = world(windowed());
+    let (a, _b, session) = after_a_match(&w);
+    assert!(w.core.late_traced().is_empty(), "nobody of the first assignment");
+    w.advance(20.0);
+    let mut c = sign_in(&w, &dev_ticket("Caio"));
+    search(&w, &mut c, "fill");
+    assert_eq!(assigned_to(&mut c), None);
+    assert!(w.core.late_traced().is_empty(), "not while it waits");
+    write(&w, &a, "docs/Match/start", Fields::new().with("round", Value::Int(2)), None);
+    w.advance(0.5);
+    assert_eq!(assigned_to(&mut c).as_deref(), Some(session.as_str()), "seated as the match starts");
+    assert_eq!(w.core.late_traced(), vec![c.uid.clone()], "seated during the match");
+    join_session(&w, &mut c);
+    write(&w, &c, "docs/PlayerStatic/3", Fields::new().with("n", Value::Int(1)), None);
+    assert_eq!(w.core.late_traced(), vec![c.uid.clone()], "one of its two first writes");
+    write(&w, &c, &format!("docs/__pgn/All/__pus/{}", c.uid), Fields::new().with("uid", Value::str(&c.uid)), None);
+    assert!(w.core.late_traced().is_empty(), "its line is written once both came");
+}
+
 /// A search that finds the lobby in a match waits, its seat kept, and is seated when the match ends (a newcomer in a
 /// race broke it for the racers); one in a stuck match opens a lobby.
 #[test]

@@ -275,12 +275,54 @@ pub struct Seat {
     pub stream_end: Option<&'static str>,
     /// Deferment name -> writes to run when the seat ends.
     pub deferments: BTreeMap<String, Vec<Write>>,
+    /// For a seat given during a match: how fast it came up, until the "late join timing" log line is written.
+    pub late_trace: Option<LateTrace>,
 }
 
 impl Seat {
     pub fn uid(&self) -> &str {
         crate::users::tail(&self.user)
     }
+}
+
+/// When a newcomer seated during a match got its `__pus` listen answered and wrote its first documents, for the log.
+/// Its lines are lined up with the game's own reports of the same join.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LateTrace {
+    /// When it was seated.
+    pub seated_at: f64,
+    /// When its `__pus` listen was held back until the earlier members wrote theirs, and when it was answered.
+    pub pus_deferred_at: Option<f64>,
+    pub pus_released_at: Option<f64>,
+    /// Its own first write of a `docs/PlayerStatic/` document and of a `__pus` document.
+    pub first_playerstatic_at: Option<f64>,
+    pub first_pus_at: Option<f64>,
+}
+
+impl LateTrace {
+    pub fn new(now: f64) -> Self {
+        Self { seated_at: now, pus_deferred_at: None, pus_released_at: None, first_playerstatic_at: None, first_pus_at: None }
+    }
+
+    /// Note a write of the seat's own: only the first of each kind counts.
+    pub fn wrote(&mut self, name: &str, now: f64) {
+        if crate::docs::in_collection(name, "docs/PlayerStatic/") {
+            self.first_playerstatic_at.get_or_insert(now);
+        }
+        if is_pus_document(name) {
+            self.first_pus_at.get_or_insert(now);
+        }
+    }
+
+    /// Both first writes were seen.
+    pub fn complete(&self) -> bool {
+        self.first_playerstatic_at.is_some() && self.first_pus_at.is_some()
+    }
+}
+
+/// A document directly in a `__pus` collection (`docs/__pgn/<pgn>/__pus/<id>`), whatever its `pgn`.
+pub fn is_pus_document(name: &str) -> bool {
+    name.starts_with("docs/__pgn/") && name.rsplit_once('/').is_some_and(|(dir, id)| dir.ends_with("/__pus") && !id.is_empty())
 }
 
 #[derive(Debug)]
@@ -673,6 +715,7 @@ impl Lobby {
             streamless_since: None,
             stream_end: None,
             deferments: BTreeMap::new(),
+            late_trace: None,
         });
         if self.host.is_none() {
             self.host = Some(ticket.uid().to_owned());
@@ -1830,5 +1873,19 @@ mod tests {
         m.remove_seat(lobby, &uid);
         m.remove_seat(lobby, &crate::users::ticket_user_id("b"));
         assert!(m.lobbies.is_empty());
+    }
+
+    #[test]
+    fn a_late_trace_keeps_the_first_write_of_each_kind() {
+        assert!(is_pus_document("docs/__pgn/All/__pus/u") && is_pus_document("docs/__pgn/Race7/__pus/u"));
+        assert!(!is_pus_document("docs/__pgn/All/__pus/") && !is_pus_document("docs/__pgn/All/__stu/u") && !is_pus_document("docs/__pus/u"));
+        let mut t = LateTrace::new(10.0);
+        t.wrote("docs/Profile/3", 11.0);
+        t.wrote("docs/PlayerStatic/3", 12.0);
+        t.wrote("docs/PlayerStatic/3", 13.0);
+        assert!(!t.complete());
+        t.wrote("docs/__pgn/All/__pus/u", 14.0);
+        assert!(t.complete());
+        assert_eq!((t.first_playerstatic_at, t.first_pus_at), (Some(12.0), Some(14.0)));
     }
 }
