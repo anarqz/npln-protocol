@@ -73,7 +73,7 @@ impl Rule {
             Rule::Presence => rate(200.0, 20.0), // the game sends a burst of ~30+ on match assignment
             Rule::Subscribe => rate(60.0, 1.0),
             Rule::Upload => rate(10.0, 0.1),    // 10, then 6/min
-            Rule::Download => rate(30.0, 0.5),  // 30, then 30/min
+            Rule::Download => rate(100.0, 1.0), // 100, then 60/min: a list of pictures at once
             Rule::Other => rate(100.0, 20.0),
         }
     }

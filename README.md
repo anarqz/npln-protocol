@@ -8,7 +8,7 @@ accounts and no network of servers: the program that uses it brings those.
 | --- | --- |
 | `contracts/`, `rust/contracts` | the protocol's messages, and the crate generated from them |
 | `rust/lobby` | the lobby as a state machine without sockets (`Core`), `GameRules`, what a game adds to it, and `Players`, who may sign in |
-| `rust/gateway` | its transport: TLS, HTTP/2 and gRPC framing, TURN, the NAT probe responder, the voice and video relay |
+| `rust/gateway` | its transport: TLS, HTTP/2 and gRPC framing, the files a game sends and fetches over HTTP, TURN, the NAT probe responder, the voice and video relay |
 | `rust/npln` | the two together, listening (`npln::serve_core`), and the certificate a game's patch trusts |
 | `rust/ticket` | seat tickets (Ed25519): one way for a server of yours to say who plays, for a lobby that has no accounts |
 | `rust/product` | the names a mod and its servers are released under, installed once per process |

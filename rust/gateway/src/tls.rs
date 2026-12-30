@@ -2,7 +2,8 @@
 // Copyright (C) 2026 anarqz and contributors. Part of npln-protocol: https://github.com/anarqz/npln-protocol
 // Free software under the GNU AGPL v3 or later (LICENSE), with the terms in ADDITIONAL-TERMS.md.
 //! TLS for the game's connections: the PEM pair the game patch trusts,
-//! ALPN "h2" (a client offering no ALPN still gets HTTP/2).
+//! ALPN "h2", and "http/1.1" for a client that has no HTTP/2 ([`crate::files`]). A client offering no ALPN shows
+//! which one it speaks by how it begins.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -27,6 +28,6 @@ pub fn acceptor(cert: &Path, key: &Path) -> std::io::Result<TlsAcceptor> {
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(std::io::Error::other)?;
-    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(TlsAcceptor::from(Arc::new(cfg)))
 }

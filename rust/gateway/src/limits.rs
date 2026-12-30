@@ -10,6 +10,7 @@
 //! | HTTP/2 streams per connection | 128 at once; headers 16 KiB   |
 //! | connection with no streams    | closed after 5 min            |
 //! | gRPC message                  | 4 MiB                         |
+//! | file over HTTP                | 4 MiB, 30 s                   |
 //! | TURN requests per IP          | 50/s (burst 100)              |
 //! | TURN allocations per IP       | 8 (the 9th evicts the oldest) |
 //! | TURN relayed bytes            | 512 KiB/s per allocation      |

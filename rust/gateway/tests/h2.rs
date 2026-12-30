@@ -6,6 +6,7 @@
 //! Backend behaviour by path:
 //! - `/echo/Unary`: replies with the concatenated messages at half-close.
 //! - `/sub/Stream`: never ends by itself; echoes each message right away.
+//! - `/files/<name>`: keeps what is sent and gives it back; there is none called `gone`.
 //! - `/big/Push`: on open, pushes one 200 KiB message (past the client window).
 
 use std::collections::HashMap;
@@ -17,6 +18,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use gateway::{grpc, Backend, Call, ConnId, Out, StreamId};
 use http::Request;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -24,6 +26,7 @@ use tokio::sync::mpsc::UnboundedSender;
 struct Fake {
     calls: Mutex<HashMap<(ConnId, StreamId), (String, UnboundedSender<Out>, Vec<u8>)>>,
     events: Mutex<Vec<String>>,
+    files: Mutex<HashMap<String, Vec<u8>>>,
 }
 
 impl Fake {
@@ -65,6 +68,14 @@ impl Backend for Fake {
     fn reset(&self, conn: ConnId, stream: StreamId) {
         self.ev("reset".into());
         self.calls.lock().unwrap().remove(&(conn, stream));
+    }
+    fn file(&self, name: &str, sent: Option<&[u8]>) -> Result<Vec<u8>, u16> {
+        let mut files = self.files.lock().unwrap();
+        if let Some(sent) = sent {
+            files.insert(name.into(), sent.to_vec());
+            return Ok(Vec::new());
+        }
+        files.get(name).cloned().ok_or(404)
     }
     fn connection_closed(&self, _conn: ConnId) {
         self.ev("connection_closed".into());
@@ -214,4 +225,105 @@ async fn tls_with_alpn_h2() {
     assert_eq!(read_all(&mut body).await, grpc::frame(b"secure"));
     assert!(fake.events().contains(&"half_closed".to_string()));
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// What a game's HTTP client does: one connection, an upload that waits for the word to go on, then a download.
+async fn http1(io: impl AsyncRead + AsyncWrite + Unpin) {
+    let mut io = tokio::io::BufReader::new(io);
+    async fn head(io: &mut (impl tokio::io::AsyncBufRead + Unpin)) -> (String, usize) {
+        let (mut first, mut length) = (String::new(), 0);
+        io.read_line(&mut first).await.unwrap();
+        loop {
+            let mut l = String::new();
+            io.read_line(&mut l).await.unwrap();
+            if let Some(n) = l.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = n.trim().parse().unwrap();
+            }
+            if l.trim().is_empty() {
+                return (first.trim().to_owned(), length);
+            }
+        }
+    }
+    let drawing: Vec<u8> = (0..100_000u32).map(|n| n as u8).collect();
+    io.write_all(format!("PUT /files/up/1 HTTP/1.1\r\nHost: lobby.test\r\nContent-Length: {}\r\nExpect: 100-continue\r\n\r\n", drawing.len()).as_bytes()).await.unwrap();
+    assert_eq!(head(&mut io).await.0, "HTTP/1.1 100 Continue");
+    io.write_all(&drawing).await.unwrap();
+    assert_eq!(head(&mut io).await, ("HTTP/1.1 200 OK".into(), 0));
+    io.write_all(b"GET /files/up/1 HTTP/1.1\r\nHost: lobby.test\r\n\r\n").await.unwrap();
+    assert_eq!(head(&mut io).await, ("HTTP/1.1 200 OK".into(), drawing.len()));
+    let mut got = vec![0; drawing.len()];
+    io.read_exact(&mut got).await.unwrap();
+    assert!(got == drawing);
+    for (request, status) in [
+        ("GET /files/gone HTTP/1.1\r\nHost: x\r\n\r\n", "HTTP/1.1 404 Not Found"),
+        ("DELETE /files/up/1 HTTP/1.1\r\nHost: x\r\n\r\n", "HTTP/1.1 405 Method Not Allowed"),
+        ("POST /echo/Unary HTTP/1.1\r\nHost: x\r\nContent-Length: 9000000\r\n\r\n", "HTTP/1.1 404 Not Found"),
+    ] {
+        io.write_all(request.as_bytes()).await.unwrap();
+        assert_eq!(head(&mut io).await.0, status, "{request}");
+    }
+}
+
+#[tokio::test]
+async fn files_over_http1_on_the_same_port() {
+    let (fake, addr) = start(None).await;
+    http1(TcpStream::connect(addr).await.unwrap()).await;
+    assert!(fake.events().iter().all(|e| !e.starts_with("open")), "no call: {:?}", fake.events());
+    // Too large to be taken.
+    let mut io = TcpStream::connect(addr).await.unwrap();
+    io.write_all(b"PUT /files/up/2 HTTP/1.1\r\nHost: x\r\nContent-Length: 5000000\r\n\r\n").await.unwrap();
+    let mut got = [0; 12];
+    io.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"HTTP/1.1 413");
+}
+
+#[tokio::test]
+async fn files_over_http2_beside_the_calls() {
+    let (_, addr) = start(None).await;
+    let mut h2 = client(TcpStream::connect(addr).await.unwrap()).await;
+    let file = |method: &str, name: &str| Request::builder().method(method).uri(format!("https://lobby.test/files/{name}")).body(()).unwrap();
+    let (resp, mut send) = h2.send_request(file("PUT", "a"), false).unwrap();
+    send.send_data(Bytes::from_static(b"drawing"), true).unwrap();
+    assert_eq!(resp.await.unwrap().status(), 200);
+    let (resp, _) = h2.send_request(file("GET", "a"), true).unwrap();
+    assert_eq!(read_all(&mut resp.await.unwrap().into_body()).await, b"drawing");
+    let (resp, _) = h2.send_request(file("GET", "gone"), true).unwrap();
+    assert_eq!(resp.await.unwrap().status(), 404);
+    let (resp, mut send) = h2.send_request(req("/echo/Unary"), false).unwrap();
+    send.send_data(Bytes::from(grpc::frame(b"x")), true).unwrap();
+    assert_eq!(resp.await.unwrap().headers()["content-type"], "application/grpc");
+}
+
+/// A client that offers HTTP/1.1 only, and those that offer nothing: the first bytes tell.
+#[tokio::test]
+async fn tls_clients_without_h2() {
+    let cert = rcgen::generate_simple_self_signed(vec!["lobby.test".into()]).unwrap();
+    let dir = std::env::temp_dir().join(format!("gw-tls1-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (cp, kp) = (dir.join("cert.pem"), dir.join("key.pem"));
+    std::fs::write(&cp, cert.cert.pem()).unwrap();
+    std::fs::write(&kp, cert.key_pair.serialize_pem()).unwrap();
+    let (_, addr) = start(Some(gateway::tls::acceptor(&cp, &kp).unwrap())).await;
+    std::fs::remove_dir_all(&dir).ok();
+    let connect = |alpn: Vec<Vec<u8>>| {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert.der().clone()).unwrap();
+        let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        cfg.alpn_protocols = alpn;
+        async move {
+            let name = rustls_pki_types::ServerName::try_from("lobby.test").unwrap();
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            tokio_rustls::TlsConnector::from(Arc::new(cfg)).connect(name, tcp).await.unwrap()
+        }
+    };
+    http1(connect(vec![b"http/1.1".to_vec()]).await).await;
+    http1(connect(vec![]).await).await;
+    let mut h2 = client(connect(vec![]).await).await;
+    let (resp, mut send) = h2.send_request(req("/echo/Unary"), false).unwrap();
+    send.send_data(Bytes::from(grpc::frame(b"x")), true).unwrap();
+    assert_eq!(resp.await.unwrap().status(), 200);
 }

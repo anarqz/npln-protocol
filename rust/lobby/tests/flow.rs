@@ -2632,6 +2632,53 @@ fn searches_that_want_the_same_meet_and_the_others_time_out() {
     assert!(w.unary(a.conn, lobby::leaderboard::ISSUE_ATTACHMENT, Some(&a.token), &[]).is_err());
 }
 
+/// Rules that keep documents: an answer of many messages, a stream answered as it comes, who the caller's friends are,
+/// and files.
+#[test]
+fn rules_that_keep_documents_answer_with_as_many_messages_as_they_like() {
+    use lobby::ugc::{BULK_GET, BULK_ISSUE_ATTACHMENT, GET_DOCUMENT, RUN_QUERY};
+    struct Keeper;
+    impl GameRules for Keeper {
+        fn answers(&self, asked: &lobby::Asked, _now: f64) -> Option<Result<Vec<Vec<u8>>, (u32, String)>> {
+            let friends: Vec<Vec<u8>> = asked.friends.map(|f| f.iter().map(|f| f.clone().into_bytes()).collect()).unwrap_or_default();
+            match asked.path {
+                RUN_QUERY | BULK_GET => Some(Ok(vec![vec![1], vec![2], vec![3]])),
+                GET_DOCUMENT => Some(Ok(friends)),
+                BULK_ISSUE_ATTACHMENT if asked.body == b"bad" => Some(Err((3, "no".into()))),
+                BULK_ISSUE_ATTACHMENT => Some(Ok(vec![asked.body.to_vec()])),
+                _ => None,
+            }
+        }
+        fn file(&self, name: &str, sent: Option<&[u8]>, _now: f64) -> Result<Vec<u8>, u16> {
+            sent.map(<[u8]>::to_vec).ok_or(if name == "gone" { 410 } else { 404 })
+        }
+    }
+    let w = World::with_rules(CoreConfig::default(), Policy::default(), Arc::new(Keeper));
+    let (ana, bia) = (sign_in(&w, &dev_ticket("Ana")), sign_in(&w, &dev_ticket("Bia")));
+    let seat = |name: &str, friend: &str| lobby::RosterEntry { session_id: String::new(), name: name.into(), alive: true, friends: vec![friend.into()] };
+    w.core.roster(vec![seat("Ana", "Bia"), seat("Bia", "Ana")]);
+    for path in [RUN_QUERY, BULK_GET] {
+        let mut rx = w.call(ana.conn, path, Some(&ana.token), Some(&[]), true).1;
+        let m = |n: u8| Out::Message(vec![n]);
+        assert_eq!(drain(&mut rx), [m(1), m(2), m(3), Out::ok()], "{path}");
+    }
+    assert_eq!(w.unary(ana.conn, GET_DOCUMENT, Some(&ana.token), &[]).unwrap(), bia.uid.as_bytes());
+
+    // Each message is answered before the next one comes.
+    let (stream, mut rx) = w.call(ana.conn, BULK_ISSUE_ATTACHMENT, Some(&ana.token), Some(b"a"), false);
+    assert_eq!(drain(&mut rx), [Out::Message(b"a".to_vec())]);
+    w.core.message(ana.conn, stream, b"b");
+    w.core.half_closed(ana.conn, stream);
+    assert_eq!(drain(&mut rx), [Out::Message(b"b".to_vec()), Out::ok()]);
+    let (stream, mut rx) = w.call(ana.conn, BULK_ISSUE_ATTACHMENT, Some(&ana.token), Some(b"bad"), false);
+    w.core.message(ana.conn, stream, b"more");
+    assert!(matches!(&drain(&mut rx)[..], [Out::End { grpc_status: 3, .. }]));
+    let (_, mut rx) = w.call(w.id(), BULK_ISSUE_ATTACHMENT, None, Some(b"a"), false);
+    assert!(matches!(&drain(&mut rx)[..], [Out::End { grpc_status: 16, .. }]));
+
+    assert_eq!((w.core.file("x", Some(b"1")), w.core.file("gone", None)), (Ok(b"1".to_vec()), Err(410)));
+}
+
 /// The game with services of its own (`toyohr`): it signs in, opens its messages and sends itself one, which it waits
 /// for, under the 31 characters it keeps of its user id. What the lobby does not know its rules answer.
 #[test]

@@ -17,7 +17,7 @@ use crate::docs::{ChangeKind, Store, Write, WriteRequest};
 use crate::lobbies::{is_pus_document, Assignment, LateTrace, ListedLobby, ListedMember, Listing, Lobby, LobbyId, Matchmaker, ModeCounts, Policy, Room, SeatRoom, State as LobbyState, StreamKey, Watcher};
 use crate::msgs::{self, Member, SessionView, OP_CURRENT, OP_SUCCEEDED};
 use crate::social::{self, KeepAlive, Social};
-use crate::rules::{GameRules, GroupWrite, NoRules};
+use crate::rules::{Asked, GameRules, GroupWrite, NoRules};
 use crate::limits::{self, caps, FloodWatch, Flooding, Limiter, Rule};
 use crate::users::{self, Audience, Directory, Tokens, Verified, TOKEN_TTL_SECS};
 use crate::value::{Document, Fields, Value};
@@ -138,6 +138,8 @@ enum Kind {
     Inbox,
     /// Likewise, with a cursor in every message ([`crate::toyohr`]).
     LobbyInbox,
+    /// The game's rules answer every message as it comes ([`GameRules::answers`]); OK at half-close.
+    Each,
 }
 
 /// `<PRODUCT>_TRACE_BODIES=1`: every message of every call in hex, for learning a game's traffic on a server of
@@ -166,6 +168,7 @@ fn kind_of(path: &str) -> Kind {
         ROOM_TRACK => Kind::RoomTrack,
         RECV_MESSAGE => Kind::Inbox,
         toyohr::RECV_MESSAGE => Kind::LobbyInbox,
+        BULK_ISSUE_ATTACHMENT => Kind::Each,
         p if SUBSCRIPTIONS.contains(&p) => Kind::Subscription,
         _ => Kind::Unary,
     }
@@ -536,6 +539,10 @@ impl Core {
                     s.session_frame(key, body, now, &mut sends)
                 }
                 Kind::PresenceKeepAlive => s.keepalive(key, body, now, &mut sends),
+                Kind::Each => {
+                    let path = s.streams[&key].path.clone();
+                    s.each(key, &path, body, now, &mut sends)
+                }
                 // Unary and server-streaming requests carry one message; extras are ignored.
                 _ => {
                     let st = s.streams.get_mut(&key).expect("checked");
@@ -578,6 +585,7 @@ impl Core {
                 Kind::FriendUsers if s.friend_wait.contains_key(&key) => {}
                 Kind::FriendUsers => sends.push((key, Out::Message(s.friend_snapshot(key)))),
                 Kind::RoomTrack => s.room_track(key, &body, now, &mut sends),
+                Kind::Each => sends.push((key, Out::ok())),
                 Kind::KeepUserSession | Kind::PresenceKeepAlive => {
                     sends.push((key, Out::ok()));
                     s.stream_ended(key, "half-close", now);
@@ -625,6 +633,12 @@ impl Core {
                 s.quality.entry(uid).or_default().rtt(rtt.as_secs_f64() * 1000.0, now);
             }
         })
+    }
+
+    /// A file over HTTP, for the game's rules ([`GameRules::file`]).
+    pub fn file(&self, name: &str, sent: Option<&[u8]>) -> Result<Vec<u8>, u16> {
+        let (rules, now) = self.run(|s, now| (s.rules.clone(), now));
+        rules.file(name, sent, now)
     }
 
     /// A TURN allocation for client began (`live`) or ended: the players at that address relay.
@@ -1154,6 +1168,32 @@ impl State {
             .unwrap_or_else(|| self.streams.get(&key).map_or_else(String::new, |s| format!("ip:{}", s.peer)))
     }
 
+    /// The rules' answer to a call of a signed-in player.
+    fn rules_answer(&self, key: StreamKey, path: &str, body: &[u8], now: f64) -> Option<Result<Vec<Vec<u8>>, (u32, String)>> {
+        let caller = self.caller(key)?;
+        let user = users::tail(&caller);
+        let friends = self.friends.as_ref().and_then(|f| f.get(user));
+        self.rules.answers(&Asked { path, user, name: self.users.name(&caller), body, friends, port: self.cfg.gamesync_port }, now)
+    }
+
+    /// One message of a [`Kind::Each`] stream.
+    fn each(&mut self, key: StreamKey, path: &str, body: &[u8], now: f64, sends: &mut Sends) {
+        let subject = self.subject(key);
+        let end = if !self.limiter.allow(unary_rule(path), &subject, now) {
+            warn!(%subject, path, "rate limited");
+            exhausted(path.rsplit('/').next().unwrap_or(path))
+        } else if self.caller(key).is_none() {
+            Out::status(code::UNAUTHENTICATED, "sign in first")
+        } else {
+            match self.rules_answer(key, path, body, now) {
+                Some(Ok(messages)) => return sends.extend(messages.into_iter().map(|m| (key, Out::Message(m)))),
+                Some(Err(refused)) => self.refusal(refused),
+                None => Out::status(code::UNIMPLEMENTED, "not implemented by this server"),
+            }
+        };
+        sends.push((key, end));
+    }
+
     fn unary(&mut self, key: StreamKey, path: &str, body: &[u8], now: f64, sends: &mut Sends) {
         // Sign-in is limited per IP (no user yet); everything else per user.
         let subject = if matches!(path, AUTH_SIGN_IN | AUTH_ISSUE) {
@@ -1181,11 +1221,8 @@ impl State {
         // Services the lobby has an answer for where the rules have none.
         let asked = path.contains(".leaderboard.")
             || path.contains(".appconfig.")
-            || matches!(path, GET_STORED | COMMIT_STORED | ISSUE_UPLOAD | ISSUE_ATTACHMENT | BULK_ISSUE_ATTACHMENT);
-        let mut game_answer = match self.caller(key) {
-            Some(user) if asked => self.rules.call(path, users::tail(&user), self.users.name(&user), body, now),
-            _ => None,
-        };
+            || matches!(path, GET_STORED | COMMIT_STORED | ISSUE_UPLOAD | ISSUE_ATTACHMENT | BULK_GET);
+        let mut game_answer = asked.then(|| self.rules_answer(key, path, body, now)).flatten();
         let reply = match path {
             AUTH_SIGN_IN => self.sign_in(key, body, now),
             AUTH_ISSUE => self.issue_token(key, body, now),
@@ -1226,7 +1263,11 @@ impl State {
             USER_SESSION_GET | USER_SESSION_LIST => self.user_sessions(key, path, body, now),
             p if game_answer.is_some() => {
                 debug!(path = p, user = %subject, "the game's rules answer");
-                game_answer.take().unwrap().map_err(|refused| self.refusal(refused))
+                game_answer.take().unwrap().map_err(|refused| self.refusal(refused)).map(|mut messages| {
+                    let last = messages.pop().unwrap_or_default();
+                    sends.extend(messages.into_iter().map(|m| (key, Out::Message(m))));
+                    last
+                })
             }
             p if STUBS.contains(&p) => {
                 info!(path = p, user = %subject, bytes = body.len(), body = %body.iter().take(64).map(|b| format!("{b:02x}")).collect::<String>(), "stub call");
@@ -1256,14 +1297,15 @@ impl State {
             // An empty OK is fatal for any answer the game validates with an abort:
             // anything new is refused, and logged so it can be implemented.
             _ => {
-                let user = self.caller(key).filter(|_| !asked);
-                if let Some(answer) = user.and_then(|u| self.rules.call(path, users::tail(&u), self.users.name(&u), body, now)) {
+                if let Some(answer) = (!asked).then(|| self.rules_answer(key, path, body, now)).flatten() {
                     debug!(path, user = %subject, ok = answer.is_ok(), "the game's rules answer");
-                    let end = answer.map(Out::Message).map_err(|refused| self.refusal(refused));
-                    if let Ok(message) = &end {
-                        sends.push((key, message.clone()));
+                    match answer {
+                        Ok(messages) => {
+                            sends.extend(messages.into_iter().map(|m| (key, Out::Message(m))));
+                            sends.push((key, Out::ok()));
+                        }
+                        Err(refused) => sends.push((key, self.refusal(refused))),
                     }
-                    sends.push((key, end.err().unwrap_or_else(Out::ok)));
                     return;
                 }
                 warn!(path, user = %subject, bytes = body.len(), body = %body.iter().take(64).map(|b| format!("{b:02x}")).collect::<String>(), "unimplemented unary call");

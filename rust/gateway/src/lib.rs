@@ -6,7 +6,8 @@
 //! - NPLN (`npln_port`, 8905) and Gamesync (`gamesync_port`, 8906): TCP
 //!   listeners that sniff TLS (first byte 0x16) vs plaintext h2c, then speak
 //!   HTTP/2 with gRPC framing. Every call goes to a [`Backend`] as unframed
-//!   protobuf messages; the backend answers through an [`Out`] channel.
+//!   protobuf messages; the backend answers through an [`Out`] channel. The files a game sends and fetches
+//!   ([`files`]) go over the same port.
 //! - TURN relay (`turn_port`, 3478 UDP): the RFC 5766 subset Pia needs.
 //! - Pia NAT responder (`nat_port`, 10025 UDP).
 //!
@@ -18,6 +19,7 @@ use std::sync::Arc;
 
 use tokio::sync::mpsc::UnboundedSender;
 
+pub mod files;
 pub mod grpc;
 pub mod h2conn;
 pub mod limits;
@@ -70,6 +72,12 @@ pub trait Backend: Send + Sync + 'static {
     /// that timeout). Every [`h2conn::PING_EVERY`].
     fn rtt(&self, conn: ConnId, rtt: std::time::Duration) {
         let _ = (conn, rtt);
+    }
+    /// A file a game sends (`sent`) or fetches, by its name: what follows [`files::FILES`] in the address the backend
+    /// gave the game. The name is all that is known of who asks. `Err`: an HTTP status. This one may block.
+    fn file(&self, name: &str, sent: Option<&[u8]>) -> Result<Vec<u8>, u16> {
+        let _ = (name, sent);
+        Err(404)
     }
     /// A TURN allocation for `client` began (`live`) or ended.
     fn relay(&self, client: SocketAddr, live: bool) {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 anarqz and contributors. Part of npln-protocol: https://github.com/anarqz/npln-protocol
 // Free software under the GNU AGPL v3 or later (LICENSE), with the terms in ADDITIONAL-TERMS.md.
-//! TCP → (TLS) → HTTP/2 → gRPC calls into a [`Backend`].
+//! TCP → (TLS) → HTTP/2 → gRPC calls into a [`Backend`]. A connection that speaks HTTP/1.1 is for [`crate::files`].
 //!
 //! What the game relies on (verified with a game):
 //! - Response HEADERS go out as soon as the request HEADERS arrive, before
@@ -16,15 +16,17 @@
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use base64::Engine as _;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
 use h2::server::SendResponse;
 use h2::RecvStream;
 use http::{HeaderMap, HeaderValue, Request, Response};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
@@ -32,7 +34,7 @@ use tokio_rustls::TlsAcceptor;
 use crate::grpc::{self, Deframer};
 use crate::limits::{self, Bucket, Connections};
 use crate::log::line;
-use crate::{Backend, Call, ConnId, Out, StreamId};
+use crate::{files, Backend, Call, ConnId, Out, StreamId};
 
 /// How long a new connection may take to send its first byte.
 const SNIFF_TIMEOUT: Duration = Duration::from_secs(10);
@@ -97,7 +99,11 @@ async fn connection<B: Backend>(tcp: TcpStream, peer: SocketAddr, conn: ConnId, 
             Ok(Ok(stream)) => {
                 let alpn = stream.get_ref().1.alpn_protocol().map(|a| String::from_utf8_lossy(a).into_owned());
                 line(format!("conn {conn} from {peer} on :{port} (TLS, ALPN {})", alpn.as_deref().unwrap_or("none")));
-                serve_h2(stream, peer, conn, backend).await;
+                if alpn.as_deref() == Some("h2") {
+                    serve_h2(stream, peer, conn, backend).await;
+                } else {
+                    serve_either(stream, peer, conn, backend).await;
+                }
             }
             Ok(Err(e)) => line(format!("conn {conn} from {peer} on :{port}: TLS handshake failed: {e}")),
             Err(_) => line(format!("conn {conn} from {peer} on :{port}: TLS handshake timed out")),
@@ -105,8 +111,58 @@ async fn connection<B: Backend>(tcp: TcpStream, peer: SocketAddr, conn: ConnId, 
         (true, None) => line(format!("conn {conn} from {peer} on :{port}: TLS without a certificate configured")),
         (false, _) => {
             line(format!("conn {conn} from {peer} on :{port} (h2c)"));
-            serve_h2(tcp, peer, conn, backend).await;
+            serve_either(tcp, peer, conn, backend).await;
         }
+    }
+}
+
+/// HTTP/2 or HTTP/1.1, by the first bytes: every HTTP/2 client begins with the same ones, `PRI * HTTP/2.0`.
+async fn serve_either<T, B>(mut io: T, peer: SocketAddr, conn: ConnId, backend: Arc<B>)
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    B: Backend,
+{
+    let mut head = [0u8; 4];
+    match tokio::time::timeout(SNIFF_TIMEOUT, io.read_exact(&mut head)).await {
+        Ok(Ok(_)) => {}
+        _ => return backend.connection_closed(conn),
+    }
+    let io = Begun { head, read: 0, io };
+    if &head == b"PRI " {
+        serve_h2(io, peer, conn, backend).await;
+    } else {
+        files::serve_http1(io, conn, backend).await;
+    }
+}
+
+/// A connection whose first bytes were read already: it gives them again.
+struct Begun<T> {
+    head: [u8; 4],
+    read: usize,
+    io: T,
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Begun<T> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        if self.read < self.head.len() {
+            let n = buf.remaining().min(self.head.len() - self.read);
+            buf.put_slice(&self.head[self.read..self.read + n]);
+            self.read += n;
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for Begun<T> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
     }
 }
 
@@ -215,6 +271,9 @@ fn bearer(h: &HeaderMap) -> Option<&str> {
 }
 
 async fn stream<B: Backend>(req: Request<RecvStream>, mut respond: SendResponse<Bytes>, peer: SocketAddr, conn: ConnId, backend: Arc<B>) {
+    if req.uri().path().starts_with(files::FILES) {
+        return files::http2_request(req, respond, backend).await;
+    }
     let sid: StreamId = u64::from(u32::from(respond.stream_id()));
     let path = req.uri().path().to_string();
     let authority = req.uri().authority().map(|a| a.to_string()).unwrap_or_default();

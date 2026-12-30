@@ -11,6 +11,8 @@
 //! [`Core`]: crate::Core
 //! [`Core::with_rules`]: crate::Core::with_rules
 
+use std::collections::HashSet;
+
 use crate::value::{Document, Fields};
 
 /// The hosts most of these games ask for ([`GameRules::host_names`]).
@@ -357,10 +359,47 @@ pub trait GameRules: Send + Sync + 'static {
         None
     }
 
+    /// As [`Self::call`], for an answer of any number of messages and for rules that ask who the caller's friends are.
+    /// The Core asks this one. A stream of requests ([`crate::ugc::BULK_ISSUE_ATTACHMENT`]) is asked for message by
+    /// message. By default: [`Self::call`].
+    fn answers(&self, asked: &Asked, now: f64) -> Option<Result<Vec<Vec<u8>>, (u32, String)>> {
+        self.call(asked.path, asked.user, asked.name, asked.body, now).map(|a| a.map(|m| vec![m]))
+    }
+
+    /// A file a game sends (`sent`) or fetches over HTTP, at an address these rules gave out: `name` is what follows
+    /// `/files/` in it (the `gateway` crate's `files`). Nothing else is known of who asks, so a name is one nobody can
+    /// guess. `Err`: an HTTP status. Not under the lobby's lock: it may read a disk.
+    fn file(&self, name: &str, sent: Option<&[u8]>, now: f64) -> Result<Vec<u8>, u16> {
+        let _ = (name, sent, now);
+        Err(404)
+    }
+
     /// Whether the documents of a session of `mode` are logged whole (a game whose flow is still being learned).
     fn traces_documents(&self, mode: &str) -> bool {
         let _ = mode;
         false
+    }
+}
+
+/// A call the lobby leaves to the rules ([`GameRules::answers`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Asked<'a> {
+    pub path: &'a str,
+    /// The signed-in caller's id, and the name of its seat ticket.
+    pub user: &'a str,
+    pub name: Option<&'a str>,
+    pub body: &'a [u8],
+    /// The ids of the caller's mutual friends who are online. `None`: nobody told the lobby of friends.
+    pub friends: Option<&'a HashSet<String>>,
+    /// The port that games reach this lobby at, for the address of a file ([`GameRules::file`]). It belongs in there: a
+    /// game's HTTP client looks a host up without saying which port it wants, and what leads the game to this server
+    /// may then leave it at 443.
+    pub port: u16,
+}
+
+impl Asked<'_> {
+    pub fn is_friend(&self, user: &str) -> bool {
+        self.friends.is_some_and(|f| f.contains(user) || f.iter().any(|f| crate::users::same_user(f, user)))
     }
 }
 

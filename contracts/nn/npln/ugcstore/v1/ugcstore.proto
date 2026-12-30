@@ -7,7 +7,9 @@
 // it contains no game code. The package, service and method names, and some field names, are the ones the client uses,
 // because the protocol needs them.
 //
-// nn.npln.ugcstore.v1: the player profile read at sign-in.
+// nn.npln.ugcstore.v1: stored documents, each with named fields and at most one file attached, such as the player profile
+// read at sign-in. A file goes over HTTPS, to and from an address a call gives. rust/lobby/src/ugc.rs reads the writes and
+// the queries, whose fields it documents.
 syntax = "proto3";
 
 package nn.npln.ugcstore.v1;
@@ -23,6 +25,30 @@ service Ugcstore {
   // `tenants/current/documents/__grs_scopes/<scope>/__grs_users/<user>/__grs_profiles/default`: `rating {rating, deviation,
   // volatility}` (doubles) and `stats {match_total, win_total, lose_total, disconnect_total}`.
   rpc GetDocument(GetDocumentRequest) returns (Document);
+  // An address for a file, which a commit then attaches to a document (`ImportAttachment`).
+  rpc IssueUploadUri(IssueUploadUriRequest) returns (IssueUploadUriResponse);
+  // Where a document's file is.
+  rpc IssueAttachmentUri(IssueAttachmentUriRequest) returns (IssueAttachmentUriResponse);
+  // The same, one answer for each request as it comes.
+  rpc BulkIssueAttachmentUri(stream IssueAttachmentUriRequest) returns (stream IssueAttachmentUriResponse);
+}
+
+message IssueUploadUriRequest {
+  string tenant = 1;
+  bool resumable = 2;
+}
+
+message IssueUploadUriResponse {
+  string uri = 1;
+}
+
+message IssueAttachmentUriRequest {
+  // The document's name.
+  string parent = 1;
+}
+
+message IssueAttachmentUriResponse {
+  string uri = 1;
 }
 
 message GetDocumentRequest {
