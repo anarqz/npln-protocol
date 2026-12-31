@@ -669,8 +669,8 @@ impl Core {
     }
 
     /// For the roster call: each live seat session in a lobby -> (lobby id, its ussid, every
-    /// member's ussid ascending). The seat server hands it to that seat's own launcher, so the
-    /// game's crash records can name their room.
+    /// member's ussid in join order, the game's mesh host first). The seat server hands it to that seat's own launcher,
+    /// so the game's crash records can name their room.
     pub fn rooms(&self) -> HashMap<String, (String, u32, Vec<u32>)> {
         self.seat_rooms().into_iter().map(|(sid, r)| (sid, (r.lobby, r.ussid, r.ussids))).collect()
     }
@@ -685,8 +685,10 @@ impl Core {
             for (uid, sid) in s.seat_sessions.iter().filter(|(uid, _)| online.contains(uid.as_str())) {
                 let Some(lobby) = s.mm.lobby_of(uid).and_then(|id| s.mm.lobbies.get(&id)) else { continue };
                 let Some(me) = lobby.seat(uid) else { continue };
-                let mut ussids: Vec<u32> = lobby.seats.iter().map(|x| x.ussid).collect();
-                ussids.sort_unstable();
+                // in join order: everyone downstream (seat diag, the mods' crash and comm-error records) names the
+                // first the host, and the game's mesh host is the lowest join_seq, not the lowest ussid (2026-12-31:
+                // sorted by ussid, the label was wrong in about a third of MKW's lobbies)
+                let ussids = lobby.ussids_by_join();
                 let player = s.mm.tickets.get(&me.ticket).and_then(|t| msgs::player_attributes(&t.player)).unwrap_or_default();
                 out.insert(
                     sid.clone(),

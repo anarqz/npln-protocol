@@ -448,6 +448,14 @@ impl Lobby {
         self.seats.iter().min_by_key(|s| s.join_seq)
     }
 
+    /// Members' ussids by [`Seat::join_seq`], the [`Lobby::mesh_host`] first. Not the seats' order: the host pick
+    /// (`host_by_connection`) gives out the join places again without moving the seats.
+    pub fn ussids_by_join(&self) -> Vec<u32> {
+        let mut seats: Vec<&Seat> = self.seats.iter().collect();
+        seats.sort_by_key(|s| s.join_seq);
+        seats.iter().map(|s| s.ussid).collect()
+    }
+
     /// A member wrote `__gs/m` with `cp` true, which looks like the game closing its session to new players. Only
     /// logged: any member can write it, and it has never been seen written live.
     pub fn participation_closed(&self) -> bool {
@@ -1388,7 +1396,7 @@ pub struct SeatRoom {
     pub lobby: String,
     /// This member's ussid.
     pub ussid: u32,
-    /// Every member's ussid, ascending: the first is the game's mesh host.
+    /// Every member's ussid in join order ([`Lobby::ussids_by_join`]): the first is the game's mesh host.
     pub ussids: Vec<u32>,
     /// As in the list of live lobbies ([`ListedLobby::kind`], [`ListedLobby::state`]).
     pub kind: &'static str,
@@ -1613,6 +1621,27 @@ mod tests {
         let l = *m.lobbies.keys().next().unwrap();
         m.remove_seat(l, &crate::users::ticket_user_id("a"));
         assert_eq!(ids(&m), (vec!["2*".into(), "5".into()], "2,5".into()));
+    }
+
+    /// The seats' room list (crash and comm-error records name its first the host) is in join order, the mesh host
+    /// first: not by ussid, and not in the seats' order, which the host pick does not move.
+    #[test]
+    fn ussids_by_join_put_the_mesh_host_first() {
+        let mut m = mm();
+        for (n, (name, ussid)) in [("a", 7u32), ("b", 2), ("c", 5)].into_iter().enumerate() {
+            let t = m.create(&format!("tenants/t/users/{}", crate::users::ticket_user_id(name)), "race", vec![], 1);
+            m.track(t, (n as u64 + 1, 1), |_| ussid, 0.0, None);
+        }
+        let l = *m.lobbies.keys().next().unwrap();
+        let lobby = m.lobbies.get_mut(&l).unwrap();
+        assert_eq!((lobby.ussids_by_join(), lobby.mesh_host().map(|s| s.ussid)), (vec![7, 2, 5], Some(7)));
+        // the host pick gives the first join place to the last seat (as `choose_host` does): it comes first
+        let seqs: Vec<u64> = lobby.seats.iter().map(|s| s.join_seq).collect();
+        for (seat, seq) in lobby.seats.iter_mut().zip([seqs[1], seqs[2], seqs[0]]) {
+            seat.join_seq = seq;
+        }
+        assert_eq!((lobby.ussids_by_join(), lobby.mesh_host().map(|s| s.ussid)), (vec![5, 7, 2], Some(5)));
+        assert_eq!(lobby.ussids(), [7, 2, 5], "the seats themselves did not move");
     }
 
     /// A lobby between two matches of a game that fills its lobbies: newcomers only shortly after the verdict, and
