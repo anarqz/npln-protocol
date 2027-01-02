@@ -288,11 +288,15 @@ pub fn asked_fest_name(body: &[u8]) -> Result<String> {
 /// A pick, as a [`CREATE_FEST_ENTRY`] request `{1 parent, 2 {2 team, 3 region}}` makes it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FestPick {
+    /// The festival's name, `<tenant>/fests/<id>`.
     pub parent: String,
+    /// The team, as the game says it (`alpha`, or a path that ends with it): [`fest_team`].
     pub team: String,
+    /// The player's region, as the game says it.
     pub region: String,
 }
 
+/// The pick a [`CREATE_FEST_ENTRY`] request makes.
 pub fn fest_pick(body: &[u8]) -> Result<FestPick> {
     let entry = wire::bytes_field(body, 2)?.unwrap_or_default();
     Ok(FestPick {

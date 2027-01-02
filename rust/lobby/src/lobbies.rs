@@ -1403,17 +1403,22 @@ pub struct MatchView {
 /// The searches of one mode, the longest waiting first.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct QueueView {
+    /// The mode searched for, the game's config name.
     pub mode: String,
     /// The players a match of it begins with.
     pub size: usize,
+    /// Its searches.
     pub tickets: Vec<TicketView>,
 }
 
 /// One search: a player and those it brings.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TicketView {
+    /// The search's id.
     pub id: String,
+    /// The user id of the player who searches.
     pub user: String,
+    /// The user ids of those the player brings.
     pub members: Vec<String>,
     /// When its player began to search (seconds since 1970).
     pub since: f64,
@@ -1422,13 +1427,17 @@ pub struct TicketView {
 /// One lobby.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LobbyView {
+    /// The lobby's id.
     pub id: String,
+    /// Its mode, the game's config name.
     pub mode: String,
     /// [`GameRules::room_kind`] for a room, else [`GameRules::lobby_kind`].
     pub kind: &'static str,
     /// It was made by a player, not by matchmaking.
     pub room: bool,
+    /// Where it is: gathering its players, open, in a match or between two.
     pub state: State,
+    /// The players it takes, at most.
     pub capacity: usize,
     /// In join order.
     pub members: Vec<String>,
@@ -1436,6 +1445,7 @@ pub struct LobbyView {
     pub connecting: Vec<String>,
     /// The team a member is on, where the game said.
     pub teams: BTreeMap<String, String>,
+    /// The member who hosts it, if one does.
     pub host: Option<String>,
     /// Seconds since 1970.
     pub created: f64,
