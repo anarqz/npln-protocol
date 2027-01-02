@@ -31,6 +31,11 @@ pub const GET_VIOLATION: &str = "/nn.npln.toyohr.v1.UserScreening/GetViolation";
 pub const LOCKER_DOCUMENTS: &str = "/nn.npln.toyohr.v1.Locker/SelectDocuments";
 pub const CANOLA_DOCUMENTS: &str = "/nn.npln.toyohr.v1.Canola/SelectDocuments";
 pub const FEST_SCHEDULE: &str = "/nn.npln.toyohr.v1.FestService/SelectFestSchedule";
+pub const CREATE_FEST_ENTRY: &str = "/nn.npln.toyohr.v1.FestService/CreateFestEntry";
+pub const GET_FEST_ENTRY: &str = "/nn.npln.toyohr.v1.FestService/GetFestEntry";
+pub const GET_FEST_RESULT: &str = "/nn.npln.toyohr.v1.FestService/GetFestResult";
+pub const FEST_DECRYPTION_KEY: &str = "/nn.npln.toyohr.v1.FestService/GetFestDecryptionKey";
+pub const FEST_BREAKING_NEWS: &str = "/nn.npln.toyohr.v1.FestService/SelectFestBreakingNews";
 pub const INITIALIZE_ATTRIBUTES: &str = "/nn.npln.toyohr.v1.GameRecord/InitializeAttributes";
 pub const CREATE_FEST_POWER: &str = "/nn.npln.toyohr.v1.GameRecord/CreateFestPowerMeasurement";
 pub const GET_DOCUMENT: &str = "/nn.npln.ugcstore.v1.Ugcstore/GetDocument";
@@ -222,12 +227,162 @@ pub fn vs_params(target: &str, set: &str, start: u64, attributes: &Fields) -> Ve
 /// The answer to [`FEST_SCHEDULE`]: the festival `id`, for every one of `regions`. `times`: when it opens, starts, is
 /// halfway, ends and closes. The game wants one even when none is near: without it its lobby lacks a part.
 pub fn fest_schedule(tenant: &str, id: &str, regions: &[&str], target: &str, times: [u64; 5]) -> Vec<u8> {
+    fest_schedule_of(tenant, &FestShown { id, regions, target, game_data: "", revision: "", times })
+}
+
+/// A festival as [`FEST_SCHEDULE`] tells of it.
+#[derive(Clone, Copy, Debug)]
+pub struct FestShown<'a> {
+    pub id: &'a str,
+    pub regions: &'a [&'a str],
+    pub target: &'a str,
+    /// The pack of the delivery cache the festival's words and pictures are in, and its revision. Empty for one that is
+    /// only still to come: the game opens no pack before the festival opens.
+    pub game_data: &'a str,
+    pub revision: &'a str,
+    /// When it opens, starts, is halfway, ends and closes.
+    pub times: [u64; 5],
+}
+
+/// [`fest_schedule`] with the festival's pack.
+pub fn fest_schedule_of(tenant: &str, f: &FestShown) -> Vec<u8> {
+    let (id, times) = (f.id, f.times);
     let m = Msg::new().bytes(1, format!("{tenant}/festSchedules/{id}")).bytes(2, format!("{tenant}/fests/{id}"));
-    let m = regions.iter().fold(m, |m, r| m.bytes(3, r)).bytes(4, target);
+    let mut m = f.regions.iter().fold(m, |m, r| m.bytes(3, r)).bytes(4, f.target);
+    if !f.game_data.is_empty() {
+        m = m.bytes(5, f.game_data).bytes(6, f.revision);
+    }
     let table = times.iter().zip(1..).fold(Msg::new(), |m, (t, n)| m.msg(n, &wire::seconds(*t)));
     let shown = Msg::new().msg(1, &wire::seconds(times[0])).msg(2, &wire::seconds(times[4]));
-    let m = regions.iter().fold(m.msg(7, &table), |m, r| m.msg(8, &Msg::new().bytes(1, r).msg(2, &shown)));
+    let m = f.regions.iter().fold(m.msg(7, &table), |m, r| m.msg(8, &Msg::new().bytes(1, r).msg(2, &shown)));
     Msg::new().msg(1, &m).into_bytes()
+}
+
+// ---- the rest of a festival: picks, results, keys, big wins --------------------------------------------------------
+// Field numbers as OpenPak recorded them (github.com/openpak/npln, titles/splatoon-3, AGPL-3.0).
+
+/// The festival a name of [`crate::toyohr`]'s festival services is of: `tenants/<t>/fests/<id>[/...]`,
+/// `tenants/<t>/festResults/<id>` or `tenants/<t>/festSchedules/<id>`.
+pub fn fest_of(name: &str) -> Option<&str> {
+    let mut parts = name.split('/');
+    while let Some(p) = parts.next() {
+        if matches!(p, "fests" | "festResults" | "festSchedules") {
+            return parts.next().filter(|id| !id.is_empty());
+        }
+    }
+    None
+}
+
+/// A team as the game may say it, `alpha` or a name that ends in it: `alpha`, `bravo` or `charlie`, else `None`.
+pub fn fest_team(said: &str) -> Option<&'static str> {
+    let last = said.rsplit('/').next().unwrap_or(said);
+    ["alpha", "bravo", "charlie"].into_iter().find(|t| last.eq_ignore_ascii_case(t))
+}
+
+/// The name a request of [`GET_FEST_ENTRY`], [`GET_FEST_RESULT`] or [`FEST_DECRYPTION_KEY`] asks for, or the parent of
+/// one of [`CREATE_FEST_ENTRY`] or [`FEST_BREAKING_NEWS`]: its first field.
+pub fn asked_fest_name(body: &[u8]) -> Result<String> {
+    Ok(wire::str_field(body, 1)?.unwrap_or_default())
+}
+
+/// A pick, as a [`CREATE_FEST_ENTRY`] request `{1 parent, 2 {2 team, 3 region}}` makes it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FestPick {
+    pub parent: String,
+    pub team: String,
+    pub region: String,
+}
+
+pub fn fest_pick(body: &[u8]) -> Result<FestPick> {
+    let entry = wire::bytes_field(body, 2)?.unwrap_or_default();
+    Ok(FestPick {
+        parent: asked_fest_name(body)?,
+        team: wire::str_field(entry, 2)?.unwrap_or_default(),
+        region: wire::str_field(entry, 3)?.unwrap_or_default(),
+    })
+}
+
+/// A `FestEntry {1 name, 2 team, 3 region}`: `user` is the player's id.
+pub fn fest_entry(tenant: &str, fest: &str, user: &str, team: &str, region: &str) -> Vec<u8> {
+    Msg::new().bytes(1, format!("{tenant}/fests/{fest}/entries/{user}")).bytes(2, team).bytes(3, region).into_bytes()
+}
+
+/// The keys of a festival's pack that may be given now; an empty one is left out.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FestKeys {
+    pub notice: String,
+    pub start: String,
+    pub alpha: String,
+    pub bravo: String,
+    pub charlie: String,
+    pub winners: String,
+    pub winning_team: String,
+}
+
+/// A `FestDecryptionKey`, for the festival `fest`.
+pub fn fest_keys(tenant: &str, fest: &str, k: &FestKeys) -> Vec<u8> {
+    let fields = [(2, &k.notice), (3, &k.start), (4, &k.winners), (5, &k.alpha), (6, &k.bravo), (7, &k.charlie), (8, &k.winning_team)];
+    let m = Msg::new().bytes(1, format!("{tenant}/fests/{fest}/decryptionKey"));
+    fields.into_iter().filter(|(_, v)| !v.is_empty()).fold(m, |m, (n, v)| m.bytes(n, v)).into_bytes()
+}
+
+/// Each team's share of something, as the game shows it.
+pub type Ratios = Vec<(String, f64)>;
+
+/// What a `FestResult` tells, each part only once it is known.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FestOutcome {
+    pub yobisai: Option<Ratios>,
+    pub midterm: Option<Ratios>,
+    /// The three lists of the final count.
+    pub finals: Option<[Ratios; 3]>,
+    /// Each team's points.
+    pub points: Option<Vec<(String, i64)>>,
+}
+
+fn ratios(number: u32, list: &[(String, f64)]) -> Msg {
+    list.iter().fold(Msg::new(), |m, (team, r)| m.msg(number, &Msg::new().bytes(1, team).fixed64(2, r.to_bits())))
+}
+
+/// A `FestResult`, for the festival `fest`.
+pub fn fest_result(tenant: &str, fest: &str, o: &FestOutcome) -> Vec<u8> {
+    let valid = Msg::new().varint(1, 1);
+    let mut m = Msg::new().bytes(1, format!("{tenant}/festResults/{fest}"));
+    if let Some(list) = &o.yobisai {
+        m = m.msg(2, &valid.clone().raw(&ratios(2, list).0));
+    }
+    if let Some(list) = &o.midterm {
+        m = m.msg(3, &valid.clone().raw(&ratios(2, list).0));
+    }
+    if let Some([a, b, c]) = &o.finals {
+        m = m.msg(4, &valid.clone().raw(&ratios(2, a).0).raw(&ratios(3, b).0).raw(&ratios(4, c).0));
+    }
+    if let Some(points) = &o.points {
+        let list = points.iter().fold(Msg::new(), |m, (team, p)| m.msg(2, &Msg::new().bytes(1, team).varint(2, *p as u64)));
+        m = m.msg(5, &valid.raw(&list.0));
+    }
+    m.into_bytes()
+}
+
+/// One of a festival's big wins.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FestNews {
+    pub name: String,
+    /// The winners' ids.
+    pub winners: Vec<String>,
+    pub team: String,
+    /// Of the battle: `10x`, `100x`, `333x`.
+    pub kind: String,
+}
+
+/// A `SelectFestBreakingNewsResponse`.
+pub fn fest_news(tenant: &str, news: &[FestNews]) -> Vec<u8> {
+    news.iter()
+        .fold(Msg::new(), |m, n| {
+            let item = n.winners.iter().fold(Msg::new().bytes(1, &n.name), |m, w| m.bytes(2, format!("{tenant}/users/{w}")));
+            m.msg(1, &item.bytes(4, &n.team).bytes(5, &n.kind))
+        })
+        .into_bytes()
 }
 
 /// The parts of an [`INITIALIZE_ATTRIBUTES`] request: a player's first record of something.
@@ -501,6 +656,90 @@ mod tests {
         let data = map_of([(b"k", v)]).0;
         assert!(merge(&[], &data).is_err());
         assert!(merge(&data, &data).is_err());
+    }
+
+    #[test]
+    fn a_festival_to_come_is_told_as_before_and_one_with_a_pack_names_it() {
+        let regions = ["JP", "US"];
+        let times = [10, 20, 30, 40, 50];
+        let old = fest_schedule("tenants/t", "JUEA-00000", &regions, "default", times);
+        let shown = FestShown { id: "JUEA-00000", regions: &regions, target: "default", game_data: "", revision: "", times };
+        assert_eq!(fest_schedule_of("tenants/t", &shown), old);
+        let packed = fest_schedule_of("tenants/t", &FestShown { game_data: "juea-open", revision: "r1", ..shown });
+        let schedule = wire::bytes_field(&packed, 1).unwrap().unwrap();
+        assert_eq!(wire::str_field(schedule, 5).unwrap().as_deref(), Some("juea-open"));
+        assert_eq!(wire::str_field(schedule, 6).unwrap().as_deref(), Some("r1"));
+        assert_eq!(wire::repeated_bytes(schedule, 8).unwrap().len(), 2, "shown in each region");
+    }
+
+    #[test]
+    fn a_festival_name_and_team_are_read_whatever_their_shape() {
+        assert_eq!(fest_of("tenants/t/fests/JUEA-1/entries/u"), Some("JUEA-1"));
+        assert_eq!(fest_of("tenants/t/festResults/JUEA-1"), Some("JUEA-1"));
+        assert_eq!(fest_of("tenants/t/fests/JUEA-1/decryptionKey"), Some("JUEA-1"));
+        assert_eq!(fest_of("tenants/t/fests/"), None);
+        assert_eq!(fest_of("tenants/t/users/u"), None);
+        assert_eq!(fest_team("alpha"), Some("alpha"));
+        assert_eq!(fest_team("Bravo"), Some("bravo"));
+        assert_eq!(fest_team("tenants/t/fests/f/teams/charlie"), Some("charlie"));
+        assert_eq!(fest_team("delta"), None);
+        assert_eq!(fest_team(""), None);
+    }
+
+    #[test]
+    fn a_pick_is_read_and_answered() {
+        let body = Msg::new().bytes(1, "tenants/t/fests/F").msg(2, &Msg::new().bytes(2, "alpha").bytes(3, "US")).0;
+        let pick = fest_pick(&body).unwrap();
+        assert_eq!(pick, FestPick { parent: "tenants/t/fests/F".into(), team: "alpha".into(), region: "US".into() });
+        assert_eq!(fest_pick(&[]).unwrap(), FestPick::default());
+        let entry = fest_entry("tenants/t", "F", "u1", "alpha", "US");
+        assert_eq!(wire::str_field(&entry, 1).unwrap().as_deref(), Some("tenants/t/fests/F/entries/u1"));
+        assert_eq!(asked_fest_name(&entry).unwrap(), "tenants/t/fests/F/entries/u1");
+    }
+
+    #[test]
+    fn only_the_keys_given_are_told() {
+        let keys = FestKeys { notice: "n".into(), start: "s".into(), alpha: "a".into(), ..FestKeys::default() };
+        let m = fest_keys("tenants/t", "F", &keys);
+        let numbers: Vec<u32> = wire::fields(&m).flatten().map(|(n, _)| n).collect();
+        assert_eq!(numbers, [1, 2, 3, 5]);
+        assert_eq!(wire::str_field(&m, 1).unwrap().as_deref(), Some("tenants/t/fests/F/decryptionKey"));
+    }
+
+    #[test]
+    fn a_result_has_only_its_known_parts() {
+        let r = |a: f64, b: f64| vec![("alpha".to_owned(), a), ("bravo".to_owned(), b)];
+        let half = fest_result("tenants/t", "F", &FestOutcome { midterm: Some(r(0.6, 0.4)), ..FestOutcome::default() });
+        let numbers: Vec<u32> = wire::fields(&half).flatten().map(|(n, _)| n).collect();
+        assert_eq!(numbers, [1, 3]);
+        let mid = wire::bytes_field(&half, 3).unwrap().unwrap();
+        assert_eq!(wire::varint_field(mid, 1).unwrap(), Some(1));
+        let first = wire::repeated_bytes(mid, 2).unwrap()[0];
+        assert_eq!(wire::str_field(first, 1).unwrap().as_deref(), Some("alpha"));
+        let ratio = wire::fields(first).flatten().find_map(|f| if let (2, wire::Field::Fixed64(v)) = f { Some(f64::from_bits(v)) } else { None });
+        assert_eq!(ratio, Some(0.6));
+        let all = FestOutcome {
+            yobisai: Some(r(0.0, 0.0)),
+            midterm: Some(r(0.6, 0.4)),
+            finals: Some([r(0.5, 0.5), r(0.3, 0.7), r(0.9, 0.1)]),
+            points: Some(vec![("alpha".into(), 50), ("bravo".into(), 30)]),
+        };
+        let end = fest_result("tenants/t", "F", &all);
+        let finals = wire::bytes_field(&end, 4).unwrap().unwrap();
+        assert_eq!([2, 3, 4].map(|n| wire::repeated_bytes(finals, n).unwrap().len()), [2, 2, 2]);
+        let overall = wire::bytes_field(&end, 5).unwrap().unwrap();
+        assert_eq!(wire::varint_field(wire::repeated_bytes(overall, 2).unwrap()[0], 2).unwrap(), Some(50));
+    }
+
+    #[test]
+    fn big_wins_name_their_winners_as_users() {
+        let news = [FestNews { name: "n1".into(), winners: vec!["u1".into(), "u2".into()], team: "alpha".into(), kind: "100x".into() }];
+        let m = fest_news("tenants/t", &news);
+        let item = wire::repeated_bytes(&m, 1).unwrap()[0];
+        let winners: Vec<&[u8]> = wire::repeated_bytes(item, 2).unwrap();
+        assert_eq!(winners, [b"tenants/t/users/u1".as_slice(), b"tenants/t/users/u2".as_slice()]);
+        assert_eq!(wire::str_field(item, 5).unwrap().as_deref(), Some("100x"));
+        assert!(fest_news("tenants/t", &[]).is_empty());
     }
 
     #[test]

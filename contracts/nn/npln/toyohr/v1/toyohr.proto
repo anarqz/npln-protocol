@@ -180,9 +180,116 @@ message LeagueSchedule {
 
 // ---- festivals, and what a player has won ----
 
+// The festival's own words, pictures and teams are not here: they come in a pack of the delivery cache (BCAT), which the
+// game opens with the keys GetFestDecryptionKey gives as the festival goes on. A name the game can't read aborts it
+// (2162-0001), and so does an empty answer where it expects one: an absent entry, result or key is a NOT_FOUND with
+// the services' detail.
 service FestService {
   // Between festivals too: one that is still to come.
   rpc SelectFestSchedule(SelectFestScheduleRequest) returns (SelectFestScheduleResponse);
+  // The player picks a team, from the opening. The first pick stays: a second answers the first.
+  rpc CreateFestEntry(CreateFestEntryRequest) returns (FestEntry);
+  // The caller's own pick, whoever the name says.
+  rpc GetFestEntry(GetFestEntryRequest) returns (FestEntry);
+  // From halfway, the report of the first half; from the end, the results.
+  rpc GetFestResult(GetFestResultRequest) returns (FestResult);
+  // The keys of the pack, those of the present part of the festival and the parts before it.
+  rpc GetFestDecryptionKey(GetFestDecryptionKeyRequest) returns (FestDecryptionKey);
+  // The festival's big wins so far.
+  rpc SelectFestBreakingNews(SelectFestBreakingNewsRequest) returns (SelectFestBreakingNewsResponse);
+}
+
+message CreateFestEntryRequest {
+  string parent = 1;  // tenants/<t>/fests/<id>
+  FestEntry fest_entry = 2;
+}
+
+message GetFestEntryRequest {
+  string name = 1;  // tenants/<t>/fests/<id>/entries/<user>
+}
+
+message GetFestResultRequest {
+  string name = 1;  // tenants/<t>/festResults/<id>
+}
+
+message GetFestDecryptionKeyRequest {
+  string name = 1;  // tenants/<t>/fests/<id>/decryptionKey
+  bool show_all_keys = 2;
+}
+
+message SelectFestBreakingNewsRequest {
+  string parent = 1;  // tenants/<t>/fests/<id>
+  string region = 2;
+}
+
+message SelectFestBreakingNewsResponse {
+  repeated FestBreakingNews breaking_news = 1;
+}
+
+message FestEntry {
+  string name = 1;  // tenants/<t>/fests/<id>/entries/<user>
+  string fest_team = 2;  // alpha, bravo or charlie
+  string fest_region = 3;
+}
+
+// Each part's key from the time the part begins: the notice from the opening, the start and the teams' from the start,
+// the winners' from the end, with the winning team.
+message FestDecryptionKey {
+  string name = 1;
+  string notice_key = 2;
+  string start_key = 3;
+  string result_winning_team_key = 4;
+  string team_alpha_key = 5;
+  string team_bravo_key = 6;
+  string team_charlie_key = 7;
+  string winning_team = 8;
+}
+
+message FestTeamPoint {
+  string fest_team = 1;
+  int64 points = 2;
+}
+
+message FestTeamRatio {
+  string fest_team = 1;
+  double ratio = 2;
+}
+
+message FestResult {
+  message Yobisai {
+    bool is_valid = 1;
+    repeated FestTeamRatio team_ratios = 2;
+  }
+  message HonsaiMidterm {
+    bool is_valid = 1;
+    repeated FestTeamRatio team_ratios = 2;
+  }
+  message HonsaiFinal {
+    bool is_valid = 1;
+    repeated FestTeamRatio ratios1 = 2;
+    repeated FestTeamRatio ratios2 = 3;
+    repeated FestTeamRatio ratios3 = 4;
+  }
+  message Overall {
+    bool is_valid = 1;
+    repeated FestTeamPoint points = 2;
+    gamesync.v1.MapValue weights = 3;
+  }
+
+  string name = 1;  // tenants/<t>/festResults/<id>
+  Yobisai yobisai = 2;
+  HonsaiMidterm honsai_midterm = 3;
+  HonsaiFinal honsai_final = 4;
+  Overall overall = 5;
+  int32 unknown_6 = 6;
+}
+
+message FestBreakingNews {
+  string name = 1;
+  repeated string winners = 2;  // tenants/<t>/users/<user>
+  repeated string unknown_3 = 3;
+  string fest_team = 4;
+  string kind = 5;  // of the battle: 10x, 100x, 333x
 }
 
 message SelectFestScheduleRequest {
