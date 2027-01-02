@@ -1389,6 +1389,60 @@ pub struct ListedLobby {
     pub map: Option<u32>,
 }
 
+/// What matchmaking holds, for a page that shows it to players ([`crate::Core::view`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MatchView {
+    /// By mode.
+    pub queues: Vec<QueueView>,
+    /// Oldest first.
+    pub lobbies: Vec<LobbyView>,
+    /// The profile name of every user the view names, by user id.
+    pub names: BTreeMap<String, String>,
+}
+
+/// The searches of one mode, the longest waiting first.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct QueueView {
+    pub mode: String,
+    /// The players a match of it begins with.
+    pub size: usize,
+    pub tickets: Vec<TicketView>,
+}
+
+/// One search: a player and those it brings.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TicketView {
+    pub id: String,
+    pub user: String,
+    pub members: Vec<String>,
+    /// When its player began to search (seconds since 1970).
+    pub since: f64,
+}
+
+/// One lobby.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LobbyView {
+    pub id: String,
+    pub mode: String,
+    /// [`GameRules::room_kind`] for a room, else [`GameRules::lobby_kind`].
+    pub kind: &'static str,
+    /// It was made by a player, not by matchmaking.
+    pub room: bool,
+    pub state: State,
+    pub capacity: usize,
+    /// In join order.
+    pub members: Vec<String>,
+    /// Members whose game has not connected yet.
+    pub connecting: Vec<String>,
+    /// The team a member is on, where the game said.
+    pub teams: BTreeMap<String, String>,
+    pub host: Option<String>,
+    /// Seconds since 1970.
+    pub created: f64,
+    pub started_at: Option<f64>,
+    pub ended_at: Option<f64>,
+}
+
 /// The lobby a seat session is in, for the seat server to hand that seat's own launcher and mod
 /// ([`crate::Core::seat_rooms`]).
 #[derive(Clone, Debug, PartialEq, Eq)]

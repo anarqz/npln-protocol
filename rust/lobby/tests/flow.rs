@@ -2884,3 +2884,30 @@ fn a_matched_session_says_its_settings_in_its_assignment() {
     assert_eq!(get(&w, &a, "docs/__gs/f").unwrap().get("mcn"), Some(&Value::str("battle")));
     assert_eq!(get(&w, &b, "docs/__gs/r").unwrap().get("ipc"), Some(&Value::Int(2)));
 }
+
+/// Rules that keep the Core they are in see what matchmaking holds, and do not keep the Core alive.
+#[test]
+fn rules_attached_to_the_core_view_the_searches_and_lobbies() {
+    #[derive(Default)]
+    struct Watching(std::sync::Mutex<Option<lobby::WeakCore>>);
+    impl GameRules for Watching {
+        fn attached(&self, core: lobby::WeakCore) {
+            *self.0.lock().unwrap() = Some(core);
+        }
+    }
+    let rules = Arc::new(Watching::default());
+    let w = World::with_rules(CoreConfig::default(), Policy::default(), rules.clone());
+    let core = rules.0.lock().unwrap().clone().expect("attached as it was built");
+    assert_eq!(core.upgrade().expect("live").view(), lobby::MatchView::default());
+    let mut a = sign_in(&w, &seat_ticket("Ana", "s-ana"));
+    search(&w, &mut a, "versus");
+    let view = core.upgrade().unwrap().view();
+    let searching: Vec<&str> = view.queues.iter().flat_map(|q| q.tickets.iter().map(|t| t.user.as_str())).collect();
+    let seated: Vec<&str> = view.lobbies.iter().flat_map(|l| l.members.iter().map(String::as_str)).collect();
+    assert_eq!(searching.len() + seated.len(), 1, "Ana once: {view:?}");
+    let ana = searching.first().or(seated.first()).unwrap();
+    assert_eq!(view.names.get(*ana).map(String::as_str), Some("Ana"));
+    assert!(view.lobbies.iter().all(|l| l.mode == "versus" && !l.room));
+    drop(w);
+    assert!(core.upgrade().is_none(), "the rules did not keep it");
+}

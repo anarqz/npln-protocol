@@ -14,7 +14,7 @@ use tracing::{debug, info, warn};
 
 use crate::toyohr;
 use crate::docs::{ChangeKind, Store, Write, WriteRequest};
-use crate::lobbies::{is_pus_document, Assignment, LateTrace, ListedLobby, ListedMember, Listing, Lobby, LobbyId, Matchmaker, ModeCounts, Policy, Room, SeatRoom, State as LobbyState, StreamKey, Watcher};
+use crate::lobbies::{is_pus_document, Assignment, LateTrace, ListedLobby, ListedMember, Listing, Lobby, LobbyId, LobbyView, MatchView, Matchmaker, ModeCounts, Policy, QueueView, Room, SeatRoom, State as LobbyState, StreamKey, TicketView, Watcher};
 use crate::msgs::{self, Member, SessionView, OP_CURRENT, OP_SUCCEEDED};
 use crate::social::{self, KeepAlive, Social};
 use crate::rules::{Asked, GameRules, GroupWrite, NoRules};
@@ -316,6 +316,24 @@ pub struct Core {
     inner: Arc<Inner>,
 }
 
+/// A [`Core`] that does not keep it: what a game's rules hold of the Core they are in ([`GameRules::attached`]), as a
+/// strong one there would keep it for ever.
+#[derive(Clone)]
+pub struct WeakCore(Weak<Inner>);
+
+impl WeakCore {
+    /// The Core, while it lives.
+    pub fn upgrade(&self) -> Option<Core> {
+        self.0.upgrade().map(|inner| Core { inner })
+    }
+}
+
+impl std::fmt::Debug for WeakCore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.strong_count() > 0 { "WeakCore(live)" } else { "WeakCore(gone)" })
+    }
+}
+
 impl Core {
     /// Build the core for a game with no rules of its own. Inside a tokio runtime it also starts its own timer
     /// task (gathering, the game's timers, leave detection) that stops when the last clone is dropped.
@@ -376,6 +394,7 @@ impl Core {
             ticket::TicketVerifier::default()
         });
         let secret = cfg.token_secret.clone().unwrap_or_else(|| rand::random::<[u8; 32]>().to_vec());
+        let attach = rules.clone();
         let state = State {
             tokens: Tokens::new(secret, cfg.token_ttl_secs),
             verifier,
@@ -417,7 +436,14 @@ impl Core {
             proven: HashMap::new(),
             cfg,
         };
-        Self { inner: Arc::new(Inner { state: Mutex::new(state), clock }) }
+        let core = Self { inner: Arc::new(Inner { state: Mutex::new(state), clock }) };
+        attach.attached(core.downgrade());
+        core
+    }
+
+    /// A handle that does not keep the Core alive.
+    pub fn downgrade(&self) -> WeakCore {
+        WeakCore(Arc::downgrade(&self.inner))
     }
 
     fn run<R>(&self, f: impl FnOnce(&mut State, f64) -> R) -> R {
@@ -838,6 +864,58 @@ impl Core {
             let searching: BTreeMap<&str, usize> =
                 s.mm.tickets.values().filter(|t| t.lobby.is_none() && !seated.contains(t.uid())).map(|t| (t.uid(), t.players)).collect();
             Listing { lobbies, searching: searching.into_iter().map(|(uid, n)| member(uid, n)).collect() }
+        })
+    }
+
+    /// What matchmaking holds now, for a page that shows players the searches and lobbies: every search by its mode,
+    /// every lobby with its members, and the profile names of all of them. Users are their ids ([`Seat::uid`]).
+    pub fn view(&self) -> MatchView {
+        self.run(|s, _| {
+            let name = |uid: &str| s.users.name(uid).map(str::to_owned);
+            let mut names = BTreeMap::new();
+            let mut queues: BTreeMap<&str, QueueView> = BTreeMap::new();
+            // The leader's ticket stands for those it brings.
+            let mut searches: Vec<&crate::lobbies::Ticket> = s.mm.tickets.values().filter(|t| t.lobby.is_none() && t.leader.is_none()).collect();
+            searches.sort_by(|a, b| a.row.or(a.tracked).unwrap_or(a.told).total_cmp(&b.row.or(b.tracked).unwrap_or(b.told)).then(a.id.cmp(&b.id)));
+            for t in searches {
+                let members: Vec<String> = t.companions.iter().filter_map(|c| s.mm.tickets.get(c)).map(|c| c.uid().to_owned()).collect();
+                for uid in std::iter::once(t.uid()).chain(members.iter().map(String::as_str)) {
+                    if let Some(n) = name(uid) {
+                        names.insert(uid.to_owned(), n);
+                    }
+                }
+                let size = t.group.as_ref().map(|g| g.players).or_else(|| s.rules.capacity(&t.mode)).unwrap_or(t.players);
+                let queue = queues.entry(t.mode.as_str()).or_insert_with(|| QueueView { mode: t.mode.clone(), size, tickets: Vec::new() });
+                queue.tickets.push(TicketView { id: t.id.to_string(), user: t.uid().to_owned(), members, since: t.row.or(t.tracked).unwrap_or(t.told) });
+            }
+            let mut live: Vec<&Lobby> = s.mm.lobbies.values().collect();
+            live.sort_by(|a, b| a.created.total_cmp(&b.created).then(a.id.cmp(&b.id)));
+            let lobbies = live
+                .into_iter()
+                .map(|l| {
+                    for seat in &l.seats {
+                        if let Some(n) = name(seat.uid()) {
+                            names.insert(seat.uid().to_owned(), n);
+                        }
+                    }
+                    LobbyView {
+                        id: l.id.to_string(),
+                        mode: l.mode.clone(),
+                        kind: listed_kind(s.rules.as_ref(), l),
+                        room: l.room.is_some(),
+                        state: listed_state(l),
+                        capacity: l.capacity,
+                        members: l.seats.iter().map(|x| x.uid().to_owned()).collect(),
+                        connecting: l.seats.iter().filter(|x| x.connected_at.is_none()).map(|x| x.uid().to_owned()).collect(),
+                        teams: l.seats.iter().filter_map(|x| Some((x.uid().to_owned(), x.team.clone()?))).collect(),
+                        host: l.host.as_deref().map(|h| users::tail(h).to_owned()),
+                        created: l.created,
+                        started_at: l.event_started_at.filter(|_| l.state == LobbyState::InEvent),
+                        ended_at: l.event_ended_at,
+                    }
+                })
+                .collect();
+            MatchView { queues: queues.into_values().collect(), lobbies, names }
         })
     }
 

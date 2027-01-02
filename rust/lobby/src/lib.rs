@@ -32,11 +32,11 @@ pub mod users;
 pub mod value;
 pub mod wire;
 
-pub use crate::core::{Core, VoiceRoom, STUBS};
+pub use crate::core::{Core, VoiceRoom, WeakCore, STUBS};
 pub use crate::players::{Known, Players};
 pub use crate::rules::{Asked, GameRules, GroupWrite, HOST_NAMES, NoRules, NoSessionRules, Search, SessionRules, TeamMember};
 pub use crate::social::{account_id, ticket_account_id};
-pub use crate::lobbies::{ListedLobby, ListedMember, Listing, ModeCounts, Policy, SeatRoom};
+pub use crate::lobbies::{ListedLobby, ListedMember, Listing, LobbyView, MatchView, ModeCounts, Policy, QueueView, SeatRoom, TicketView};
 pub use crate::msgs::ice;
 
 /// One per TCP connection, allocated by the transport.

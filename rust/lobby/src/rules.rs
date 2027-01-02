@@ -23,6 +23,13 @@ pub const HOST_NAMES: [&str; 2] = ["*.lp1.t.npln.srv.nintendo.net", "gamesync.np
 pub trait GameRules: Send + Sync + 'static {
     // ---- players ----------------------------------------------------------------------------
 
+    /// Once, as the Core these rules are in is built: rules that serve something of their own beside the game (a page of
+    /// the searches, say) keep it to ask the Core ([`crate::Core::view`]). Never from within a call of the Core to the
+    /// rules: it holds its lock then.
+    fn attached(&self, core: crate::WeakCore) {
+        let _ = core;
+    }
+
     /// The tenant of a sign-in that names none.
     fn default_tenant(&self) -> &str {
         "tenants/current"
