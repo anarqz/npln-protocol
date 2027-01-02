@@ -1233,6 +1233,7 @@ impl Matchmaker {
     pub fn create_room(&mut self, user: &str, mode: &str, player: Vec<u8>, players: usize, room: Room, ussid: u32, now: f64) -> (LobbyId, TicketId) {
         let game = self.rules.build_of(&player);
         let mut lobby = Lobby::new(mode, game, self.policy.capacity(mode, &*self.rules), &*self.rules, now);
+        lobby.rules = self.rules.room_session(&lobby.id.to_string(), mode, game);
         lobby.state = State::Open;
         lobby.assigned_at = Some(now);
         let attributes = crate::value::Fields::decode(&room.attributes).unwrap_or_default();
@@ -1594,6 +1595,40 @@ mod tests {
         fn room_outlives_host(&self, _mode: &str) -> bool {
             true
         }
+    }
+
+    /// A game whose matchmade sessions keep what they are told, and whose rooms do not.
+    #[derive(Debug)]
+    struct Counted;
+    #[derive(Debug)]
+    struct Keeps(bool);
+    impl crate::rules::SessionRules for Keeps {
+        fn keeps(&self, _name: &str) -> bool {
+            self.0
+        }
+    }
+    impl GameRules for Counted {
+        fn capacity(&self, _mode: &str) -> Option<usize> {
+            Some(2)
+        }
+        fn session(&self, _lobby: &str, _mode: &str, _build: Option<&'static str>) -> Box<dyn crate::rules::SessionRules> {
+            Box::new(Keeps(true))
+        }
+        fn room_session(&self, _lobby: &str, _mode: &str, _build: Option<&'static str>) -> Box<dyn crate::rules::SessionRules> {
+            Box::new(Keeps(false))
+        }
+    }
+
+    #[test]
+    fn a_room_gets_the_rules_of_a_room_and_a_matchmade_lobby_those_of_a_session() {
+        let mut m = Matchmaker::with_rules(Policy::default(), Arc::new(Counted));
+        let (room, _) = m.create_room(&format!("tenants/t/users/{}", uid("ana")), "versus", vec![], 1, Room::default(), 1, 0.0);
+        assert!(!m.lobbies[&room].rules.keeps("x"), "a room: room_session");
+        join(&mut m, "bia", "versus", 2, 0.0);
+        join(&mut m, "cris", "versus", 3, 0.0);
+        m.tick(11.0);
+        let made = *m.lobbies.keys().find(|l| **l != room).expect("the search's lobby");
+        assert!(m.lobbies[&made].rules.keeps("x"), "matchmade: session");
     }
 
     #[test]

@@ -316,6 +316,13 @@ pub trait GameRules: Send + Sync + 'static {
         Box::new(NoSessionRules)
     }
 
+    /// The rules of one new room of `mode`: a session a player made and chose the mode of, not one matchmaking made.
+    /// A game whose sessions count for something (a ranking, a festival) counts only what matchmaking made. By default
+    /// the same as [`Self::session`].
+    fn room_session(&self, lobby: &str, mode: &str, build: Option<&'static str>) -> Box<dyn SessionRules> {
+        self.session(lobby, mode, build)
+    }
+
     // ---- documents --------------------------------------------------------------------------
 
     /// May the member `writer` (its user id; `ussid` its number) write or delete the document `name`? The member
